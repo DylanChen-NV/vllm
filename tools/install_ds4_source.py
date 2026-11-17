@@ -31,7 +31,10 @@ def install(args):
         if sha(native.parent / name) != expected:
             raise ValueError("Native checksum mismatch: " + name)
     target = Path(sysconfig.get_path("purelib")) / "vllm"
-    if target.resolve() == source.resolve() or not (target / "_C.abi3.so").is_file():
+    if (
+        target.resolve() == source.resolve()
+        or not (target / "_C_stable_libtorch.abi3.so").is_file()
+    ):
         raise ValueError("Expected the pinned base vLLM wheel in site-packages")
     copied = {}
     for path in sorted(source.rglob("*")):
