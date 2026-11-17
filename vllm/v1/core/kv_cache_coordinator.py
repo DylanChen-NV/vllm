@@ -23,6 +23,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
     MambaSpec,
+    SlidingWindowMLASpec,
     SlidingWindowSpec,
 )
 from vllm.v1.request import Request
@@ -578,7 +579,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             # state; other spec types (e.g. sliding window) have no DCP-aware
             # handling yet, so reject them explicitly.
             for g in kv_cache_config.kv_cache_groups:
-                assert isinstance(g.kv_cache_spec, (FullAttentionSpec, MambaSpec)), (
+                assert isinstance(g.kv_cache_spec, (FullAttentionSpec, MambaSpec)) or (
+                    not enable_caching
+                    and isinstance(g.kv_cache_spec, SlidingWindowMLASpec)
+                    and g.kv_cache_spec.model_version == "deepseek_v4"
+                ), (
                     "DCP with hybrid KV cache layouts only supports "
                     "full-attention and Mamba groups, got: "
                     f"{type(g.kv_cache_spec).__name__}."

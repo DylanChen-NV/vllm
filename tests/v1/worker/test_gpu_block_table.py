@@ -13,6 +13,42 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("rank", range(8))
+def test_dcp_state_slots_keep_global_positions_at_c128_boundary(rank):
+    """One worker must use CP1 for state and CP8 for attention KV together."""
+    device = torch.device("cuda")
+    tables = BlockTables(
+        block_sizes=[8, 8],
+        kernel_block_sizes=[8, 8],
+        max_num_reqs=1,
+        max_num_batched_tokens=16,
+        max_num_blocks_per_group=[12, 84],
+        device=device,
+        cp_size=8,
+        cp_rank=rank,
+        cp_interleave=1,
+        replicated_groups=[False, True],
+    )
+    for width, table in zip([12, 84], tables.block_tables):
+        table.gpu[0, :width].copy_(
+            torch.arange(1, width + 1, dtype=torch.int32, device=device)
+        )
+    positions = list(range(632, 648))
+    result = tables.compute_slot_mappings(
+        torch.tensor([0], dtype=torch.int32, device=device),
+        torch.tensor([0, 16], dtype=torch.int32, device=device),
+        torch.tensor(positions, dtype=torch.int64, device=device),
+        16,
+    ).cpu()
+    expected_kv = [
+        (position // 64 + 1) * 8 + position % 64 // 8 if position % 8 == rank else -1
+        for position in positions
+    ]
+    expected_state = [(position // 8 + 1) * 8 + position % 8 for position in positions]
+    assert result[0, :16].tolist() == expected_kv
+    assert result[1, :16].tolist() == expected_state
+
+
 def test_block_tables_apply_staged_writes_fuses_kv_groups(monkeypatch):
     device = torch.device("cuda")
     block_tables = BlockTables(

@@ -440,6 +440,9 @@ def compute_global_topk_indices_and_lens(
     block_size: int,
     is_valid_token: torch.Tensor,
     output_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
+    dcp_rank: int = 0,
+    dcp_world_size: int = 1,
+    cp_kv_cache_interleave_size: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Map local topk indices to global KV cache slots and count valid entries.
 
@@ -483,6 +486,9 @@ def compute_global_topk_indices_and_lens(
         block_table.stride(0),
         block_size,
         is_valid_token,
+        DCP_RANK=dcp_rank,
+        DCP_WORLD_SIZE=dcp_world_size,
+        CP_KV_CACHE_INTERLEAVE_SIZE=cp_kv_cache_interleave_size,
         TRITON_BLOCK_SIZE=triton_block_size,
     )
     return global_topk_indices, topk_lens
@@ -501,6 +507,9 @@ def _compute_global_topk_indices_and_lens_kernel(
     block_table_stride,
     block_size,
     is_valid_token_ptr,
+    DCP_RANK: tl.constexpr,
+    DCP_WORLD_SIZE: tl.constexpr,
+    CP_KV_CACHE_INTERLEAVE_SIZE: tl.constexpr,
     TRITON_BLOCK_SIZE: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
@@ -518,25 +527,215 @@ def _compute_global_topk_indices_and_lens_kernel(
             other=-1,
         )
         is_valid = local_idx >= 0
+        owner_rank = (local_idx // CP_KV_CACHE_INTERLEAVE_SIZE) % DCP_WORLD_SIZE
+        is_local = is_valid & (owner_rank == DCP_RANK)
+        compact_offset = tl.cumsum(is_local.to(tl.int32), axis=0) - 1
 
+        local_idx = (
+            local_idx
+            // (DCP_WORLD_SIZE * CP_KV_CACHE_INTERLEAVE_SIZE)
+            * CP_KV_CACHE_INTERLEAVE_SIZE
+            + local_idx % CP_KV_CACHE_INTERLEAVE_SIZE
+        )
         block_indices = local_idx // block_size
         block_numbers = tl.load(
             block_table_ptr + req_idx * block_table_stride + block_indices,
-            mask=mask & is_valid,
+            mask=mask & is_local,
+            other=0,
         )
         block_offsets = local_idx % block_size
 
         slot_ids = block_numbers * block_size + block_offsets
-        slot_ids = tl.where(is_valid, slot_ids, -1)
         tl.store(
             global_topk_indices_ptr + token_idx * global_topk_indices_stride + offset,
-            slot_ids,
+            -1,
             mask=mask,
         )
-        count += tl.sum(is_valid.to(tl.int32), axis=0)
+        tl.store(
+            global_topk_indices_ptr
+            + token_idx * global_topk_indices_stride
+            + compact_offset,
+            slot_ids,
+            mask=mask & is_local,
+        )
+        count += tl.sum(is_local.to(tl.int32), axis=0)
 
     # Zero out length for padding tokens.
     tl.store(topk_lens_ptr + token_idx, tl.where(is_valid_token, count, 0))
+
+
+def localize_dcp_topk_indices(
+    global_indices: torch.Tensor,
+    dcp_rank: int,
+    dcp_world_size: int,
+    cp_kv_cache_interleave_size: int = 1,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Filter global compressed positions into compact rank-local positions."""
+    if dcp_world_size <= 1:
+        return global_indices
+    if cp_kv_cache_interleave_size != 1:
+        raise NotImplementedError(
+            "DeepSeek V4 DCP top-k localization supports only interleave=1."
+        )
+    if out is None:
+        out = torch.empty_like(global_indices)
+    block = triton.next_power_of_2(global_indices.shape[-1])
+    _localize_dcp_topk_indices_kernel[(global_indices.shape[0],)](
+        global_indices,
+        global_indices.stride(0),
+        out,
+        out.stride(0),
+        global_indices.shape[-1],
+        DCP_RANK=dcp_rank,
+        DCP_WORLD_SIZE=dcp_world_size,
+        BLOCK_SIZE=block,
+    )
+    return out
+
+
+@triton.jit
+def _localize_dcp_topk_indices_kernel(
+    global_ptr,
+    global_stride,
+    local_ptr,
+    local_stride,
+    width,
+    DCP_RANK: tl.constexpr,
+    DCP_WORLD_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offsets = tl.arange(0, BLOCK_SIZE)
+    mask = offsets < width
+    global_idx = tl.load(
+        global_ptr + row * global_stride + offsets, mask=mask, other=-1
+    )
+    is_local = (global_idx >= 0) & (global_idx % DCP_WORLD_SIZE == DCP_RANK)
+    compact = tl.cumsum(is_local.to(tl.int32), axis=0) - 1
+    local_idx = global_idx // DCP_WORLD_SIZE
+    tl.store(local_ptr + row * local_stride + offsets, -1, mask=mask)
+    tl.store(
+        local_ptr + row * local_stride + compact,
+        local_idx,
+        mask=mask & is_local,
+    )
+
+
+def combine_dcp_topk_swa_indices(
+    topk_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    gather_lens: torch.Tensor,
+    window_size: int,
+    topk: int,
+    M: int,
+    N: int,
+    dcp_rank: int,
+    dcp_world_size: int,
+    out: tuple[torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Combine rank-local compressed and SWA indices using global positions."""
+    combined_indices, combined_lens = out
+    block = triton.next_power_of_2(max(topk, 1))
+    _combine_dcp_topk_swa_indices_kernel[(seq_lens.shape[0], 128)](
+        combined_indices,
+        combined_indices.stride(0),
+        combined_lens,
+        topk_indices,
+        topk_indices.stride(0),
+        query_start_loc,
+        seq_lens,
+        gather_lens,
+        M,
+        N,
+        TOP_K=topk,
+        TOPK_BLOCK_SIZE=block,
+        WINDOW_SIZE=window_size,
+        DCP_RANK=dcp_rank,
+        DCP_WORLD_SIZE=dcp_world_size,
+    )
+    return combined_indices, combined_lens
+
+
+@triton.jit
+def _dcp_count_before(position, DCP_RANK: tl.constexpr, DCP_WORLD_SIZE: tl.constexpr):
+    """Count positions owned by DCP_RANK in the half-open range [0, position)."""
+    position = tl.maximum(position, 0)
+    return tl.maximum(
+        (position + DCP_WORLD_SIZE - 1 - DCP_RANK) // DCP_WORLD_SIZE,
+        0,
+    )
+
+
+@triton.jit
+def _combine_dcp_topk_swa_indices_kernel(
+    combined_indices_ptr,
+    combined_indices_stride,
+    combined_lens_ptr,
+    topk_indices_ptr,
+    topk_indices_stride,
+    query_start_loc_ptr,
+    seq_lens_ptr,
+    gather_lens_ptr,
+    M,
+    N,
+    TOP_K: tl.constexpr,
+    TOPK_BLOCK_SIZE: tl.constexpr,
+    WINDOW_SIZE: tl.constexpr,
+    DCP_RANK: tl.constexpr,
+    DCP_WORLD_SIZE: tl.constexpr,
+):
+    batch_idx = tl.program_id(0)
+    worker_id = tl.program_id(1)
+    num_workers = tl.num_programs(1)
+
+    base = tl.load(query_start_loc_ptr)
+    query_start = tl.load(query_start_loc_ptr + batch_idx) - base
+    query_end = tl.load(query_start_loc_ptr + batch_idx + 1) - base
+    query_len = query_end - query_start
+    seq_len = tl.load(seq_lens_ptr + batch_idx)
+    gather_len = tl.load(gather_lens_ptr + batch_idx)
+    query_global_start = seq_len - query_len
+    gather_global_start = seq_len - gather_len
+    local_gather_start = _dcp_count_before(
+        gather_global_start, DCP_RANK, DCP_WORLD_SIZE
+    )
+
+    for token_idx in range(query_start + worker_id, query_end, num_workers):
+        token_in_query = token_idx - query_start
+        global_pos = query_global_start + token_in_query
+
+        topk_offsets = tl.arange(0, TOPK_BLOCK_SIZE)
+        topk_values = tl.load(
+            topk_indices_ptr + token_idx * topk_indices_stride + topk_offsets,
+            mask=topk_offsets < TOP_K,
+            other=-1,
+        )
+        local_topk_len = tl.sum((topk_values >= 0).to(tl.int32), axis=0)
+        tl.store(
+            combined_indices_ptr + token_idx * combined_indices_stride + topk_offsets,
+            topk_values + M * batch_idx,
+            mask=topk_offsets < local_topk_len,
+        )
+
+        global_swa_start = tl.maximum(global_pos - WINDOW_SIZE + 1, 0)
+        local_swa_start = _dcp_count_before(global_swa_start, DCP_RANK, DCP_WORLD_SIZE)
+        local_swa_end = _dcp_count_before(global_pos + 1, DCP_RANK, DCP_WORLD_SIZE)
+        local_swa_len = local_swa_end - local_swa_start
+        swa_offsets = tl.arange(0, WINDOW_SIZE)
+        tl.store(
+            combined_indices_ptr
+            + token_idx * combined_indices_stride
+            + local_topk_len
+            + swa_offsets,
+            M * batch_idx + N + local_swa_start - local_gather_start + swa_offsets,
+            mask=swa_offsets < local_swa_len,
+        )
+        tl.store(
+            combined_lens_ptr + token_idx,
+            local_topk_len + local_swa_len,
+        )
 
 
 # FlashMLA sparse prefill asserts `params.topk % B_TOPK == 0` (see
@@ -634,9 +833,7 @@ def _fill_c128_topk_kernel(
     offsets = tl.arange(0, TOP_K)
     length = tl.load(lens_ptr + row)
     values = tl.where(offsets < length, offsets, -1)
-    tl.store(
-        output_ptr + row * output_stride_0 + offsets * output_stride_1, values
-    )
+    tl.store(output_ptr + row * output_stride_0 + offsets * output_stride_1, values)
 
 
 def fill_c128_topk(output: torch.Tensor, lengths: torch.Tensor) -> None:
@@ -703,9 +900,9 @@ def _compute_gather_lens_kernel(
     row = tl.program_id(0)
     if row >= n_rows:
         return
-    query_len = tl.load(
-        query_start_ptr + (row + 1) * query_start_stride
-    ) - tl.load(query_start_ptr + row * query_start_stride)
+    query_len = tl.load(query_start_ptr + (row + 1) * query_start_stride) - tl.load(
+        query_start_ptr + row * query_start_stride
+    )
     seq_len = tl.load(seq_lens_ptr + row * seq_lens_stride)
     prefix_len = tl.minimum(tl.maximum(seq_len - query_len, 0), window_size - 1)
     tl.store(output_ptr + row * output_stride, query_len + prefix_len)

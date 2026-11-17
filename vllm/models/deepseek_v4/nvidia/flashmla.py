@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -9,11 +10,13 @@ from vllm import envs
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v4.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4.common.ops import (
+    combine_dcp_topk_swa_indices,
     combine_topk_swa_indices,
     compute_gather_lens,
     compute_global_topk_indices_and_lens,
     dequantize_and_gather_k_cache,
     fill_c128_topk,
+    localize_dcp_topk_indices,
     zero_invalid_lens,
 )
 from vllm.models.deepseek_v4.nvidia.ops.o_proj import (
@@ -25,6 +28,7 @@ from vllm.models.deepseek_v4.sparse_mla import (
     DeepseekV4FlashMLAMetadata,
 )
 from vllm.utils.math_utils import round_up
+from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.attention.ops.flashmla import (
     flash_mla_sparse_fwd,
     flash_mla_with_kvcache,
@@ -78,6 +82,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe()
+
+        self._flashmla_window_size = self.window_size
+        if self._flashmla_window_size is None:
+            self._flashmla_window_size = 128
 
     def _o_proj(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         return deep_gemm_fp8_o_proj(
@@ -134,13 +142,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 else (self.max_model_len + self.compress_ratio - 1)
                 // self.compress_ratio
             )
-            M = N + self.window_size + self.max_num_batched_tokens
+            M = N + self._flashmla_window_size + self.max_num_batched_tokens
             if swa_only:
                 top_k = 0
             else:
                 assert self.topk_indices_buffer is not None
                 top_k = self.topk_indices_buffer.shape[-1]
-            combined_topk = round_up(top_k + self.window_size, 128)
+            combined_topk = round_up(top_k + self._flashmla_window_size, 128)
             warmup_specs: list[tuple[tuple[int, ...], torch.dtype]] = [
                 ((self.PREFILL_CHUNK_SIZE, M, q.shape[-1]), torch.bfloat16),
                 ((self.max_num_batched_tokens, combined_topk), torch.int32),
@@ -149,9 +157,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             if not swa_only and self.compress_ratio == 128:
                 # Reserve the same C128 decode buffer used by the real path so
                 # workspace locking cannot be tripped by the first replay.
-                warmup_specs.append(
-                    ((self.max_num_batched_tokens, top_k), torch.int32)
-                )
+                warmup_specs.append(((self.max_num_batched_tokens, top_k), torch.int32))
             current_workspace_manager().get_simultaneous(
                 *warmup_specs,
             )
@@ -169,6 +175,36 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         assert swa_metadata is not None
 
         swa_only = self.compress_ratio <= 1
+        dcp_enabled = self.dcp_world_size > 1
+        kernel_sink: torch.Tensor | None = self.attn_sink
+        kernel_output = output
+        kernel_lse: torch.Tensor | None = None
+        if dcp_enabled:
+            assert self.dcp_manager is not None
+            assert self.dcp_manager.query_gather is not None
+            # Padding heads are an implementation detail of FlashMLA. Gather
+            # only real TP-local heads so reduce-scatter restores the original
+            # local head shard exactly.
+            gathered_q = self.dcp_manager.query_gather(q[:, : self.n_local_heads])
+            gathered_heads = gathered_q.shape[1]
+            if gathered_heads < self.padded_heads:
+                # FlashMLA dispatches on the logical head dimension.
+                gathered_q.resize_(
+                    gathered_q.shape[0],
+                    self.padded_heads,
+                    gathered_q.shape[2],
+                )
+                gathered_q[:, gathered_heads:].zero_()
+            q = gathered_q
+            kernel_output = torch.empty_like(q)
+            kernel_lse = torch.empty(
+                (q.shape[0], q.shape[1]),
+                dtype=torch.float32,
+                device=q.device,
+            )
+            # Sink is applied once after the global DCP softmax merge.
+            kernel_sink = None
+
         # SWA-only layers (compress_ratio <= 1) don't have their own KV cache
         # allocation, so self.kv_cache may be empty after profiling cleanup.
         self_kv_cache = self.kv_cache if not swa_only else None
@@ -185,7 +221,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 positions=positions[num_decode_tokens:],
                 compressed_k_cache=self_kv_cache,
                 swa_k_cache=swa_kv_cache,
-                output=output[num_decode_tokens:],
+                output=kernel_output[num_decode_tokens:],
+                lse_output=(
+                    kernel_lse[num_decode_tokens:] if kernel_lse is not None else None
+                ),
+                attn_sink=kernel_sink,
                 attn_metadata=flashmla_metadata,
                 swa_metadata=swa_metadata,
             )
@@ -196,8 +236,34 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 swa_metadata=swa_metadata,
                 attn_metadata=flashmla_metadata,
                 swa_only=swa_only,
-                output=output[:num_decode_tokens],
+                output=kernel_output[:num_decode_tokens],
+                lse_output=(
+                    kernel_lse[:num_decode_tokens] if kernel_lse is not None else None
+                ),
+                attn_sink=kernel_sink,
             )
+
+        if dcp_enabled:
+            assert kernel_lse is not None
+            assert self.dcp_manager is not None
+            partial_output = kernel_output[:, : self.dcp_num_heads]
+            partial_lse = kernel_lse[:, : self.dcp_num_heads]
+            combine = cast(
+                Callable[..., tuple[torch.Tensor, torch.Tensor]],
+                self.dcp_manager.combine,
+            )
+            combined, global_lse = combine(
+                partial_output,
+                partial_lse,
+                return_lse=True,
+            )
+            # FlashMLA excludes sink from returned LSE. Apply the sink exactly
+            # once after combining all KV shards.
+            sink = self.attn_sink[: self.n_local_heads]
+            sink_scale = torch.sigmoid(global_lse - sink.unsqueeze(0)).unsqueeze(-1)
+            combined.mul_(sink_scale)
+            output.zero_()
+            output[:, : self.n_local_heads].copy_(combined)
 
     def _forward_decode(
         self,
@@ -207,9 +273,15 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         attn_metadata: DeepseekV4FlashMLAMetadata | None,
         swa_only: bool,
         output: torch.Tensor,
+        lse_output: torch.Tensor | None,
+        attn_sink: torch.Tensor | None,
     ) -> None:
         decode_kernel = envs.VLLM_DS4_DECODE_KERNEL.lower()
         if decode_kernel == "sparse":
+            if self.dcp_world_size > 1:
+                raise NotImplementedError(
+                    "DeepSeek V4 DCP currently supports only paged decode."
+                )
             self._forward_decode_sparse(
                 q=q,
                 compressed_k_cache=kv_cache,
@@ -243,13 +315,16 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 assert self.topk_indices_buffer is not None
                 global_indices, topk_lens = compute_global_topk_indices_and_lens(
                     self.topk_indices_buffer[:num_decode_tokens],
-                    swa_metadata.token_to_req_indices,
+                    cast(torch.Tensor, swa_metadata.token_to_req_indices),
                     attn_metadata.block_table[:num_decodes],
                     block_size,
                     is_valid,
                     output_buffers=self._global_topk_output_buffers(
                         self.topk_indices_buffer[:num_decode_tokens]
                     ),
+                    dcp_rank=self.dcp_rank,
+                    dcp_world_size=self.dcp_world_size,
+                    cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
                 )
                 topk_indices = global_indices.view(num_decode_tokens, 1, -1)
             else:
@@ -296,7 +371,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             "allocate one for this layer type."
         )
 
-        out, _ = flash_mla_with_kvcache(
+        out, lse = flash_mla_with_kvcache(
             q=q,
             k_cache=swa_cache,
             block_table=None,
@@ -307,12 +382,14 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             indices=swa_indices,
             topk_length=swa_lens,
             softmax_scale=self.scale,
-            attn_sink=self.attn_sink,
+            attn_sink=attn_sink,
             extra_k_cache=kv_cache if not swa_only else None,
             extra_indices_in_kvcache=topk_indices,
             extra_topk_length=topk_lens,
             out=output.unsqueeze(1),
         )
+        if lse_output is not None:
+            lse_output.copy_(lse.squeeze(-1))
 
     def _forward_decode_sparse(
         self,
@@ -337,10 +414,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             raise RuntimeError("decode-sparse requires at least one decode request")
         if swa_metadata.decode_swa_indices is None:
             raise RuntimeError("decode-sparse requires decode SWA indices")
-        if swa_metadata.decode_swa_indices.shape[-1] != self.window_size:
+        if swa_metadata.decode_swa_indices.shape[-1] != self._flashmla_window_size:
             raise RuntimeError(
                 "decode-sparse only supports causal SWA metadata with width "
-                f"{self.window_size}, got {swa_metadata.decode_swa_indices.shape[-1]}"
+                f"{self._flashmla_window_size}, "
+                f"got {swa_metadata.decode_swa_indices.shape[-1]}"
             )
         if (
             swa_metadata.seq_lens is None
@@ -356,8 +434,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         seq_lens = swa_metadata.seq_lens[request_start:request_end]
         seq_lens_cpu = swa_metadata.seq_lens_cpu[request_start:request_end]
         query_start_loc = (
-            swa_metadata.query_start_loc[request_start : request_end + 1]
-            - token_start
+            swa_metadata.query_start_loc[request_start : request_end + 1] - token_start
         )
         query_start_loc_cpu = (
             swa_metadata.query_start_loc_cpu[request_start : request_end + 1]
@@ -366,7 +443,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
         prefix_lens_cpu = seq_lens_cpu - query_lens_cpu
         gather_lens_cpu = query_lens_cpu + torch.clamp(
-            prefix_lens_cpu, min=0, max=self.window_size - 1
+            prefix_lens_cpu, min=0, max=self._flashmla_window_size - 1
         )
         # Fuse query-length subtraction, prefix clamp, and addition into one
         # graph-safe kernel; the CPU copy above remains the source for sizing.
@@ -375,7 +452,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             seq_lens,
             query_start_loc,
             gather_lens,
-            self.window_size,
+            self._flashmla_window_size,
         )
 
         query_lens_values = query_lens_cpu.numpy()
@@ -428,11 +505,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 raise RuntimeError(
                     "batched BI sparse decode requires one token per request"
                 )
-            max_gather = self.window_size
+            max_gather = self._flashmla_window_size
         else:
             max_gather = int(gather_lens_cpu.numpy().max())
         workspace_width = max_compressed + max_gather
-        combined_topk = round_up(top_k + self.window_size, 128)
+        combined_topk = round_up(top_k + self._flashmla_window_size, 128)
         specs: list[tuple[tuple[int, ...], torch.dtype]] = [
             ((num_decodes, workspace_width, q.shape[-1]), torch.bfloat16),
             ((num_decode_tokens, combined_topk), torch.int32),
@@ -470,6 +547,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
         if not swa_only and self.compress_ratio == 128:
             local_topk = workspace[3]
+            assert attn_metadata is not None
             assert attn_metadata.c128a_decode_topk_lens is not None
             fill_c128_topk(
                 local_topk,
@@ -481,7 +559,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             query_start_loc,
             seq_lens,
             gather_lens,
-            self.window_size,
+            self._flashmla_window_size,
             self.compress_ratio,
             top_k,
             workspace_width,
@@ -509,6 +587,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         compressed_k_cache: torch.Tensor | None,  # Only used when compress_ratio > 1
         swa_k_cache: torch.Tensor,
         output: torch.Tensor,
+        lse_output: torch.Tensor | None,
+        attn_sink: torch.Tensor | None,
         attn_metadata: DeepseekV4FlashMLAMetadata | None,
         swa_metadata: "DeepseekSparseSWAMetadata",
     ) -> None:
@@ -523,6 +603,33 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         gather_lens = swa_metadata.prefill_gather_lens
         assert seq_lens is not None
         assert gather_lens is not None
+        compressed_seq_lens = (
+            torch.zeros_like(seq_lens)
+            if self.compress_ratio <= 1
+            else torch.div(seq_lens, self.compress_ratio, rounding_mode="floor")
+        )
+        swa_seq_lens = seq_lens
+        local_gather_lens = gather_lens
+        if self.dcp_world_size > 1:
+            compressed_seq_lens = get_dcp_local_seq_lens(
+                compressed_seq_lens,
+                self.dcp_world_size,
+                self.dcp_rank,
+                self.cp_kv_cache_interleave_size,
+            )
+            swa_seq_lens = get_dcp_local_seq_lens(
+                seq_lens,
+                self.dcp_world_size,
+                self.dcp_rank,
+                self.cp_kv_cache_interleave_size,
+            )
+            swa_start_lens = get_dcp_local_seq_lens(
+                seq_lens - gather_lens,
+                self.dcp_world_size,
+                self.dcp_rank,
+                self.cp_kv_cache_interleave_size,
+            )
+            local_gather_lens = swa_seq_lens - swa_start_lens
 
         # Derive prefill-local token offsets from the full query_start_loc_cpu.
         query_start_loc_cpu = swa_metadata.query_start_loc_cpu
@@ -536,9 +643,19 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 assert self.topk_indices_buffer is not None
                 topk_indices = self.topk_indices_buffer[num_decode_tokens:]
                 topk_indices = topk_indices[:num_prefill_tokens]
+                if self.dcp_world_size > 1:
+                    scratch = self._global_topk_output_buffers(topk_indices)
+                    topk_indices = localize_dcp_topk_indices(
+                        topk_indices,
+                        self.dcp_rank,
+                        self.dcp_world_size,
+                        self.cp_kv_cache_interleave_size,
+                        out=scratch[0] if scratch is not None else None,
+                    )
             else:
                 # C128A: pre-computed during metadata build.
                 assert attn_metadata is not None
+                assert attn_metadata.c128a_prefill_topk_indices is not None
                 topk_indices = attn_metadata.c128a_prefill_topk_indices
             top_k = topk_indices.shape[-1]
         else:
@@ -546,7 +663,21 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             assert self.topk_indices_buffer is not None
             topk_indices = self.topk_indices_buffer[num_decode_tokens:]
             top_k = 0
-        if envs.VLLM_BATCH_INVARIANT:
+        if self.dcp_world_size > 1:
+            # Conservative per-request chunks keep N/M tied to this rank's
+            # local compressed and SWA lengths.
+            compressed_cpu = compressed_seq_lens.cpu().numpy()
+            gather_cpu = local_gather_lens.cpu().numpy()
+            chunk_plan = [
+                (
+                    request_index,
+                    request_index + 1,
+                    int(compressed_cpu[request_index]),
+                    int(compressed_cpu[request_index] + gather_cpu[request_index]),
+                )
+                for request_index in range(swa_metadata.num_prefills)
+            ]
+        elif envs.VLLM_BATCH_INVARIANT:
             # The grouped prefill path chooses shared workspace dimensions and
             # offsets from all requests in a chunk. Its end-to-end attention
             # output is therefore not bitwise invariant even though the sparse
@@ -556,7 +687,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             chunk_plan = _batch_invariant_prefill_chunk_plan(
                 swa_metadata,
                 self.compress_ratio,
-                self.window_size,
+                self._flashmla_window_size,
             )
             num_prefills = swa_metadata.num_prefills
             if len(chunk_plan) > num_prefills:
@@ -568,7 +699,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             )
         assert chunk_plan, "prefill chunk plan must be non-empty when num_prefills > 0"
         workspace_manager = current_workspace_manager()
-        combined_topk = round_up(top_k + self.window_size, 128)
+        combined_topk = round_up(top_k + self._flashmla_window_size, 128)
         for chunk_start, chunk_end, chunk_N, chunk_M in chunk_plan:
             chunk_size = chunk_end - chunk_start
             workspace = workspace_manager.get_simultaneous(
@@ -583,8 +714,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 block_table = attn_metadata.block_table[num_decodes:]
                 dequantize_and_gather_k_cache(
                     kv[:chunk_size],
-                    compressed_k_cache,
-                    seq_lens=seq_lens[chunk_start:chunk_end] // self.compress_ratio,
+                    cast(torch.Tensor, compressed_k_cache),
+                    seq_lens=compressed_seq_lens[chunk_start:chunk_end],
                     gather_lens=None,
                     block_table=block_table[chunk_start:chunk_end],
                     block_size=attn_metadata.block_size // self.compress_ratio,
@@ -596,8 +727,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             dequantize_and_gather_k_cache(
                 kv[:chunk_size],
                 swa_k_cache,
-                seq_lens=seq_lens[chunk_start:chunk_end],
-                gather_lens=gather_lens[chunk_start:chunk_end],
+                seq_lens=swa_seq_lens[chunk_start:chunk_end],
+                gather_lens=local_gather_lens[chunk_start:chunk_end],
                 block_table=swa_block_table[chunk_start:chunk_end],
                 block_size=swa_metadata.block_size,
                 offset=chunk_N,
@@ -613,26 +744,45 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             combined_indices_out = combined_indices_out[: query_end - query_start]
             combined_lens_out = combined_lens_out[: query_end - query_start]
 
-            combined_indices, combined_lens = combine_topk_swa_indices(
-                topk_indices[query_start:query_end],
-                query_start_loc[
-                    num_decodes + chunk_start : num_decodes + chunk_end + 1
-                ],
-                seq_lens[chunk_start:chunk_end],
-                gather_lens[chunk_start:chunk_end],
-                self.window_size,
-                self.compress_ratio,
-                top_k,
-                chunk_M,
-                chunk_N,
-                out=(combined_indices_out, combined_lens_out),
-            )
-            flash_mla_sparse_fwd(
+            if self.dcp_world_size > 1:
+                combined_indices, combined_lens = combine_dcp_topk_swa_indices(
+                    topk_indices[query_start:query_end],
+                    query_start_loc[
+                        num_decodes + chunk_start : num_decodes + chunk_end + 1
+                    ],
+                    seq_lens[chunk_start:chunk_end],
+                    gather_lens[chunk_start:chunk_end],
+                    self._flashmla_window_size,
+                    top_k,
+                    chunk_M,
+                    chunk_N,
+                    self.dcp_rank,
+                    self.dcp_world_size,
+                    out=(combined_indices_out, combined_lens_out),
+                )
+            else:
+                combined_indices, combined_lens = combine_topk_swa_indices(
+                    topk_indices[query_start:query_end],
+                    query_start_loc[
+                        num_decodes + chunk_start : num_decodes + chunk_end + 1
+                    ],
+                    swa_seq_lens[chunk_start:chunk_end],
+                    local_gather_lens[chunk_start:chunk_end],
+                    self._flashmla_window_size,
+                    self.compress_ratio,
+                    top_k,
+                    chunk_M,
+                    chunk_N,
+                    out=(combined_indices_out, combined_lens_out),
+                )
+            result = flash_mla_sparse_fwd(
                 q=q[query_start:query_end],
                 kv=kv.view(-1, 1, q.shape[-1]),
                 indices=combined_indices.unsqueeze(1),
                 sm_scale=self.scale,
-                attn_sink=self.attn_sink,
+                attn_sink=attn_sink,
                 topk_length=combined_lens,
                 out=output[query_start:query_end],
             )
+            if lse_output is not None:
+                lse_output[query_start:query_end].copy_(result[2])

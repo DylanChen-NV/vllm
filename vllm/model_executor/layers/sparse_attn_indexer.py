@@ -167,6 +167,18 @@ def _merge_dcp_topk_global(
         gathered, topk_tokens, out=topk_indices
     )
 
+    # DS4_DCP_DETERMINISTIC_MERGE_V1: atomic output slots preserve the
+    # selected set but not its order. Canonicalize IDs before FlashMLA.
+    permutation = torch.empty(
+        topk_indices.shape, dtype=torch.int64, device=topk_indices.device
+    )
+    torch.sort(
+        topk_indices,
+        dim=-1,
+        descending=True,
+        out=(topk_indices, permutation),
+    )
+
 
 @triton.jit
 def _fused_indexer_q_rope_quant_kernel(
@@ -773,6 +785,7 @@ def sparse_attn_indexer_fake(
     cp_kv_cache_interleave_size: int = 1,
     skip_topk_buffer_clear: bool = False,
 ) -> torch.Tensor:
+    assert topk_indices_buffer is not None
     return topk_indices_buffer
 
 

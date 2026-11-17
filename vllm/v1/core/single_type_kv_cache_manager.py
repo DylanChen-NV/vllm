@@ -1873,6 +1873,11 @@ def get_manager_for_kv_cache_spec(
                 max_model_len=max_model_len,
             )
         )
+    from vllm.v1.dcp_state_layout import replicated
+
+    if replicated(kv_cache_spec):
+        kwargs["dcp_world_size"] = 1
+        assert kwargs.get("pcp_world_size", 1) == 1
     manager = manager_class(kv_cache_spec, **kwargs)
     return manager
 

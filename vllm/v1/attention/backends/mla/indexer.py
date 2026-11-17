@@ -100,7 +100,7 @@ def split_indexer_prefill_chunks(
         start, chunk_m, chunk_n = end, 0, 0
 
         while end < n:
-            q, s = query_lens_cpu[end].item(), seq_lens_cpu[end].item()
+            q, s = int(query_lens_cpu[end].item()), int(seq_lens_cpu[end].item())
             new_m, new_n = chunk_m + q, chunk_n + s
             if new_n <= workspace_size and new_m * new_n <= max_logits_elems:
                 chunk_m, chunk_n = new_m, new_n
@@ -111,7 +111,8 @@ def split_indexer_prefill_chunks(
         # A single request can exceed the budget, requiring sub-chunking
         # on the query dimension.
         if end == start:
-            chunk_m, chunk_n = query_lens_cpu[end].item(), seq_lens_cpu[end].item()
+            chunk_m = int(query_lens_cpu[end].item())
+            chunk_n = int(seq_lens_cpu[end].item())
             end += 1
 
         req_slice = slice(start + request_offset, end + request_offset)
@@ -478,6 +479,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
         self.pcp_world_size = parallel_config.prefill_context_parallel_size
         self.use_pcp = self.pcp_world_size > 1
+
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
         # The DCP sparse-indexer code is parameterized by interleave size, but
         # interleave > 1 is not yet validated end-to-end (gsm8k parity fails),
@@ -580,10 +582,15 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # Get compress_ratio for DeepseekV4 support
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
             self.compress_ratio = self.kv_cache_spec.compress_ratio
-        if self.dcp_world_size > 1 and self.compress_ratio > 1:
+        if self.dcp_world_size > 1 and self.compress_ratio not in (1, 4):
             raise NotImplementedError(
-                "DCP is not supported with sparse indexer KV compression "
-                f"(compress_ratio={self.compress_ratio})."
+                "DCP sparse indexer KV compression currently supports only "
+                f"compress_ratio=4 (got {self.compress_ratio})."
+            )
+        if self.dcp_world_size > 1 and self.cp_kv_cache_interleave_size != 1:
+            raise NotImplementedError(
+                "DCP sparse indexer KV compression currently supports only "
+                "cp_kv_cache_interleave_size=1."
             )
 
         # Pre-allocate buffers for CUDA graph compatibility when
@@ -811,6 +818,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 self.kv_cache_spec.storage_block_size,
                 self.compress_ratio,
                 out=self.compressed_slot_mapping_buffer,
+                dcp_rank=self.dcp_rank,
+                dcp_world_size=self.dcp_world_size,
+                cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
             )
             if self.pcp_world_size > 1:
                 compressed_slot_mapping = get_pcp_group().all_gather(
@@ -928,16 +938,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 not use_native and max_decode_len > 1
             )
 
-            # DCP: localize the now-expanded per-token global bounds to this
-            # rank's owned KV. Done here (after expansion) so each token's global
-            # causal length is localized individually; see the comment above.
-            if dcp_local_seq_lens is not None:
-                seq_lens = self._dcp_localize_decode_seq_lens(
-                    seq_lens, num_decodes, seq_lens_is_buffer_view
-                )
-
-            # For DeepseekV4 (compress_ratio > 1), the indexer KV cache stores
-            # compressed tokens. Convert uncompressed seq_lens to compressed.
+            # Compression boundaries are global, so compress each global
+            # causal bound before assigning compressed entries to DCP ranks.
             if self.compress_ratio > 1:
                 if seq_lens_is_buffer_view:
                     seq_lens //= self.compress_ratio
@@ -949,6 +951,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     self.expanded_seq_lens_buffer[num_decodes:num_decode_tokens] = 0
                     seq_lens = self.expanded_seq_lens_buffer[:num_decode_tokens]
 
+            # Localize in the cache's token space: compressed for DeepSeek V4,
+            # uncompressed for the existing DeepSeek V3.2 path.
+            if dcp_local_seq_lens is not None:
+                seq_lens = self._dcp_localize_decode_seq_lens(
+                    seq_lens, num_decodes, seq_lens_is_buffer_view
+                )
+
             # Non-MTP: deep_gemm paged MQA logits requires 2D context_lens
             # (csrc/apis/attention.hpp). Unsqueeze to (B, 1) so downstream
             # kernels see the same (B, next_n) layout as the MTP path.
@@ -956,10 +965,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 seq_lens = seq_lens.unsqueeze(-1)
 
             # DeepGEMM is required for the paged MQA logits on CUDA devices
-            if (
-                current_platform.is_cuda()
-                and has_deep_gemm()
-            ):
+            if current_platform.is_cuda() and has_deep_gemm():
                 self.scheduler_metadata_buffer[:] = get_paged_mqa_logits_metadata(
                     seq_lens,
                     self.kv_cache_spec.storage_block_size,
@@ -1007,7 +1013,7 @@ def build_prefill_chunk_metadata(
     dcp_world_size: int = 1,
     cp_kv_cache_interleave_size: int = 1,
 ) -> DeepseekV32IndexerPrefillChunkMetadata | None:
-    total_seq_lens = compressed_seq_lens_cpu[start_idx:end_idx].sum().item()
+    total_seq_lens = int(compressed_seq_lens_cpu[start_idx:end_idx].sum().item())
     if total_seq_lens == 0:
         return None
 
@@ -1076,13 +1082,13 @@ def build_prefill_chunk_metadata(
         COMPRESS_RATIO=compress_ratio,
     )
 
-    token_start = query_start_loc_cpu[start_idx].item()
+    token_start = int(query_start_loc_cpu[start_idx].item())
     if query_slice is not None:
         token_end = token_start + qs_stop
         token_start = token_start + qs_start
         skip_kv_gather = skip_kv_gather or qs_start > 0
     else:
-        token_end = query_start_loc_cpu[end_idx].item()
+        token_end = int(query_start_loc_cpu[end_idx].item())
 
     return DeepseekV32IndexerPrefillChunkMetadata(
         cu_seqlen_ks=cu_seq_len_ks,

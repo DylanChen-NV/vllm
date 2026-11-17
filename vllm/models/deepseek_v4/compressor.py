@@ -200,6 +200,8 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
             dtype=self.dtype,
             sliding_window=self.sliding_window,
             alignment=576 if uses_fp8_ds_mla_layout else 512,
+            model_version="deepseek_v4",
+            dcp_replicated=True,
         )
 
     def forward(self): ...

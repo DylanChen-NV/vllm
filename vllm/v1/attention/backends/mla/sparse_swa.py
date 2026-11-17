@@ -6,6 +6,7 @@ from typing import ClassVar, cast
 import torch
 
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.distributed import get_dcp_group
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.warmup.jit_warmup import (
     VllmJitKernel,
@@ -414,6 +415,15 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         self.max_num_batched_tokens = (
             self.vllm_config.scheduler_config.max_num_batched_tokens
         )
+        parallel_config = self.vllm_config.parallel_config
+        self.dcp_world_size = parallel_config.decode_context_parallel_size
+        self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
+        self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+        if self.dcp_world_size > 1 and self.cp_kv_cache_interleave_size != 1:
+            raise NotImplementedError(
+                "DeepSeek V4 SWA DCP currently supports only "
+                "cp_kv_cache_interleave_size=1."
+            )
 
         # Handle MTP: adjust decode_threshold like the indexer does
         spec_config = self.vllm_config.speculative_config
@@ -529,13 +539,23 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         )
 
         is_valid_token = self.is_valid_token[: slot_mapping.shape[0]]
-        is_valid_token.copy_(slot_mapping >= 0)
+        if self.dcp_world_size > 1:
+            # A query is valid on every DCP rank even though only its owner
+            # rank receives a writable KV slot.
+            is_valid_token.fill_(False)
+            is_valid_token[: common_attn_metadata.num_actual_tokens] = True
+        else:
+            is_valid_token.copy_(slot_mapping >= 0)
 
         non_causal = not common_attn_metadata.causal
         decode_swa_indices = self.decode_swa_indices
         if num_decode_tokens > 0:
             self.decode_swa_lens[num_decode_tokens:] = 0
             if non_causal:
+                if self.dcp_world_size > 1:
+                    raise NotImplementedError(
+                        "DeepSeek V4 DCP does not support DSpark non-causal decode."
+                    )
                 assert self.is_dspark, (
                     "Non-causal DeepseekV4 SWA is only supported for the DSpark "
                     "speculation mode, but causal=False was set without DSpark."
@@ -579,6 +599,9 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                     block_table.stride(0),
                     self.block_size,
                     token_offset=0,
+                    DCP_RANK=self.dcp_rank,
+                    DCP_WORLD_SIZE=self.dcp_world_size,
+                    CP_KV_CACHE_INTERLEAVE_SIZE=self.cp_kv_cache_interleave_size,
                     TRITON_BLOCK_SIZE=1024,
                 )
 
@@ -601,6 +624,9 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 block_table.stride(0),
                 self.block_size,
                 token_offset=num_decode_tokens,
+                DCP_RANK=self.dcp_rank,
+                DCP_WORLD_SIZE=self.dcp_world_size,
+                CP_KV_CACHE_INTERLEAVE_SIZE=self.cp_kv_cache_interleave_size,
                 TRITON_BLOCK_SIZE=1024,
             )
 
@@ -678,6 +704,9 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             metadata.block_table.stride(0),
             self.block_size,
             token_offset=0,
+            DCP_RANK=self.dcp_rank,
+            DCP_WORLD_SIZE=self.dcp_world_size,
+            CP_KV_CACHE_INTERLEAVE_SIZE=self.cp_kv_cache_interleave_size,
             TRITON_BLOCK_SIZE=1024,
         )
         tile_sched = self.build_tile_scheduler(metadata.num_decode_tokens)
@@ -782,6 +811,9 @@ def _compute_swa_indices_and_lens_kernel(
     block_table_stride,
     block_size,
     token_offset,
+    DCP_RANK: tl.constexpr,
+    DCP_WORLD_SIZE: tl.constexpr,
+    CP_KV_CACHE_INTERLEAVE_SIZE: tl.constexpr,
     TRITON_BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -804,27 +836,51 @@ def _compute_swa_indices_and_lens_kernel(
     start_pos = tl.maximum(pos - window_size + 1, 0)
     end_pos = pos + 1
 
-    swa_len = end_pos - start_pos
-    tl.store(swa_lens_ptr + pid, swa_len)
+    global_swa_len = end_pos - start_pos
+    local_swa_len = tl.zeros((), dtype=tl.int32)
 
     for i in range(0, window_size, TRITON_BLOCK_SIZE):
         offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
+        output_mask = offset < window_size
+        in_window = offset < global_swa_len
+        global_pos = start_pos + offset
 
-        pos_offset = start_pos + offset
-        block_indices = pos_offset // block_size
+        virtual_block_size = block_size * DCP_WORLD_SIZE
+        virtual_block_id = global_pos // virtual_block_size
+        virtual_block_offset = global_pos % virtual_block_size
+        is_local = (
+            virtual_block_offset // CP_KV_CACHE_INTERLEAVE_SIZE
+        ) % DCP_WORLD_SIZE == DCP_RANK
+        valid_local = in_window & is_local
+        compact_offset = tl.cumsum(valid_local.to(tl.int32), axis=0) - 1
+
+        local_block_offset = (
+            virtual_block_offset // (DCP_WORLD_SIZE * CP_KV_CACHE_INTERLEAVE_SIZE)
+        ) * CP_KV_CACHE_INTERLEAVE_SIZE + (
+            virtual_block_offset % CP_KV_CACHE_INTERLEAVE_SIZE
+        )
+        block_indices = virtual_block_id + local_block_offset // block_size
         block_numbers = tl.load(
             block_table_ptr + req_idx * block_table_stride + block_indices,
-            mask=pos_offset < end_pos,
+            mask=valid_local,
+            other=0,
         )
-        block_offsets = pos_offset % block_size
-        slot_ids = block_numbers * block_size + block_offsets
+        slot_ids = block_numbers * block_size + local_block_offset % block_size
 
-        slot_ids = tl.where(offset < swa_len, slot_ids, -1)
+        # Initialize the complete row, then compact this rank's owned slots.
         tl.store(
             swa_indices_ptr + pid * swa_indices_stride + offset,
-            slot_ids,
-            mask=offset < window_size,
+            -1,
+            mask=output_mask,
         )
+        tl.store(
+            swa_indices_ptr + pid * swa_indices_stride + compact_offset,
+            slot_ids,
+            mask=valid_local,
+        )
+        local_swa_len += tl.sum(valid_local.to(tl.int32), axis=0)
+
+    tl.store(swa_lens_ptr + pid, local_swa_len)
 
 
 # TODO(ben): unify this kernel to reduce duplication

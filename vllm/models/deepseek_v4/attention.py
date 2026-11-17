@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import DeepseekV2Config, DeepseekV3Config
+from transformers import PreTrainedConfig
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -39,7 +39,7 @@ from vllm.config import (
     VllmConfig,
     get_current_vllm_config,
 )
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -59,6 +59,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     get_max_prefill_buffer_size,
 )
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
+from vllm.v1.attention.ops.dcp_utils import MLADCPManager
 from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MLAAttentionSpec,
@@ -189,6 +190,30 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         quant_config = vllm_config.quant_config
         cache_config = vllm_config.cache_config
         tp_size = get_tensor_model_parallel_world_size()
+        parallel_config = vllm_config.parallel_config
+        self.dcp_world_size = parallel_config.decode_context_parallel_size
+        self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
+        self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+        if self.dcp_world_size > 1:
+            if self.cp_kv_cache_interleave_size != 1:
+                raise NotImplementedError(
+                    "DeepSeek V4 DCP currently supports only "
+                    "cp_kv_cache_interleave_size=1."
+                )
+            if parallel_config.prefill_context_parallel_size > 1:
+                raise NotImplementedError(
+                    "DeepSeek V4 DCP cannot currently be combined with PCP."
+                )
+            if vllm_config.speculative_config is not None:
+                raise NotImplementedError(
+                    "DeepSeek V4 DCP currently requires speculative decoding "
+                    "to be disabled."
+                )
+            if parallel_config.dcp_comm_backend == "a2a":
+                raise NotImplementedError(
+                    "DeepSeek V4 attention sinks require the DCP all-gather/"
+                    "reduce-scatter backend so global LSE can be returned."
+                )
         layer_id = extract_layer_index(prefix)
 
         self.prefix = prefix  # Alias for compatibility with compressor
@@ -216,6 +241,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         # Padded Q head count is dictated by the platform subclass.
         self.padded_heads = self.get_padded_num_q_heads(self.n_local_heads)
+        self.dcp_num_heads = self.n_local_heads * self.dcp_world_size
+        # DCP gathers real heads; FlashMLA consumes padded backing storage.
+        if self.dcp_num_heads > self.padded_heads:
+            raise NotImplementedError(
+                "DeepSeek V4 FlashMLA DCP gathered query heads exceed the "
+                f"kernel capacity: {self.dcp_num_heads} > {self.padded_heads}."
+            )
         # Sink padded to the same head count, initialized to -inf (no sink
         # effect). Weight loading fills the first n_local_heads slots.
         self.attn_sink = nn.Parameter(
@@ -250,7 +282,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             return_bias=False,
             prefix=f"{prefix}.wo_a",
         )
-        self.wo_a.is_bmm = True
+        cast(Any, self.wo_a).is_bmm = True
         self.wo_a.bmm_batch_size = self.n_local_groups
         self.wo_b = RowParallelLinear(
             self.n_groups * self.o_lora_rank,
@@ -331,6 +363,20 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         if prefix:
             compilation_config.static_forward_context[prefix] = self
         self.kv_cache = torch.tensor([])
+        self.dcp_manager: MLADCPManager | None = None
+        if self.dcp_world_size > 1:
+            self.dcp_manager = MLADCPManager(
+                vllm_config=vllm_config,
+                device=next(self.wq_b.parameters()).device,
+                num_heads=self.n_local_heads,
+                query_head_dim=self.head_dim,
+                output_head_dim=self.head_dim,
+                query_dtype=cast(torch.dtype, vllm_config.model_config.dtype),
+                output_dtype=cast(torch.dtype, vllm_config.model_config.dtype),
+                padded_num_heads=self.padded_heads,
+                is_lse_base_on_e=True,
+                use_pcp=False,
+            )
 
         # Create the compressor for layers with compress_ratio > 1; after the
         # attention setup above so its KV-cache prefix (self.prefix) is set.
@@ -466,7 +512,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             def compressor_kv_score() -> torch.Tensor:
                 return torch.mm(
                     hidden_states,
-                    compressor.fused_wkv_wgate.weight.T,
+                    cast(torch.Tensor, compressor.fused_wkv_wgate.weight.T),
                     out_dtype=torch.float32,
                 )
 
@@ -483,7 +529,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             def indexer_compressor_kv_score() -> torch.Tensor:
                 return torch.mm(
                     hidden_states,
-                    indexer.compressor.fused_wkv_wgate.weight.T,
+                    cast(torch.Tensor, indexer.compressor.fused_wkv_wgate.weight.T),
                     out_dtype=torch.float32,
                 )
 
@@ -708,7 +754,7 @@ class DeepseekV4Indexer(nn.Module):
     def __init__(
         self,
         vllm_config: VllmConfig,
-        config: DeepseekV2Config | DeepseekV3Config,
+        config: PreTrainedConfig,
         hidden_size: int,
         q_lora_rank: int,
         quant_config: QuantizationConfig | None,
@@ -805,7 +851,7 @@ class DeepseekV4Indexer(nn.Module):
             self.head_dim,
             self.max_model_len,
             self.max_total_seq_len,
-            self.topk_indices_buffer,
+            cast(torch.Tensor, self.topk_indices_buffer),
             skip_k_cache_insert=True,
             use_fp4_cache=self.use_fp4_kv,
         )
@@ -864,7 +910,7 @@ class DeepseekV4Indexer(nn.Module):
             return fused_indexer_q_rope_quant(
                 positions,
                 q,
-                rotary_emb.cos_sin_cache,
+                cast(torch.Tensor, rotary_emb.cos_sin_cache),
                 indexer_weights,
                 self.softmax_scale,
                 self.n_head**-0.5,

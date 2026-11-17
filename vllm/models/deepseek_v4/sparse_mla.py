@@ -10,6 +10,7 @@ import torch
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
+from vllm.distributed import get_dcp_group
 from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
@@ -146,6 +147,10 @@ class DeepseekV4FlashMLAMetadataBuilder(
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.model_config = vllm_config.model_config
+        parallel_config = vllm_config.parallel_config
+        self.dcp_world_size = parallel_config.decode_context_parallel_size
+        self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
+        self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
         # Classify single-token queries (plus num_speculative_tokens via
         # supports_spec_as_decode=True) as decodes; longer queries go to prefill.
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
@@ -214,6 +219,9 @@ class DeepseekV4FlashMLAMetadataBuilder(
                 int(self.kv_cache_spec.storage_block_size),
                 self.compress_ratio,
                 out=self.compressed_slot_mapping_buffer,
+                dcp_rank=self.dcp_rank,
+                dcp_world_size=self.dcp_world_size,
+                cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
             )
 
         c128a_fields: dict[str, torch.Tensor | None] = {}
@@ -289,6 +297,9 @@ class DeepseekV4FlashMLAMetadataBuilder(
             self.c128a_decode_lens_buffer,
             self.c128a_prefill_buffer,
             max_compressed_tokens=active_topk_width,
+            dcp_rank=self.dcp_rank,
+            dcp_world_size=self.dcp_world_size,
+            cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
         )
 
         result: dict[str, torch.Tensor | None] = {}
@@ -314,14 +325,19 @@ def build_c128a_topk_metadata(
     decode_lens_buffer: torch.Tensor,
     prefill_buffer: torch.Tensor,
     max_compressed_tokens: int = 8192,
+    dcp_rank: int = 0,
+    dcp_world_size: int = 1,
+    cp_kv_cache_interleave_size: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Single kernel for all C128A tokens (decode + prefill).
+    """Build rank-local C128A indices for decode and prefill.
 
-    Decode tokens: position → block_table lookup → global slot ids + topk_lens.
-    Prefill tokens: position → local indices [0, ..., n-1, -1, ...].
-
-    Writes into packed views of pre-allocated buffers for CUDA graph stability.
+    Compression happens in global token space. With DCP, compressed positions
+    are then assigned to ranks and converted to dense rank-local indices.
     """
+    if dcp_world_size > 1 and cp_kv_cache_interleave_size != 1:
+        raise NotImplementedError(
+            "C128 DCP metadata currently supports only cp_kv_cache_interleave_size=1."
+        )
     num_tokens = positions.shape[0]
     num_prefill_tokens = num_tokens - num_decode_tokens
 
@@ -353,6 +369,9 @@ def build_c128a_topk_metadata(
         block_table.stride(0),
         block_size,
         slot_mapping,
+        DCP_RANK=dcp_rank,
+        DCP_WORLD_SIZE=dcp_world_size,
+        CP_KV_CACHE_INTERLEAVE_SIZE=cp_kv_cache_interleave_size,
         BLOCK_SIZE=1024,
     )
     return global_decode, decode_lens, prefill_local
@@ -377,34 +396,46 @@ def _build_c128a_topk_metadata_kernel(
     block_table_stride,
     block_size,
     slot_mapping_ptr,
+    DCP_RANK: tl.constexpr,
+    DCP_WORLD_SIZE: tl.constexpr,
+    CP_KV_CACHE_INTERLEAVE_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
     position = tl.load(positions_ptr + token_idx)
     num_compressed = (position + 1) // compress_ratio
     num_compressed = tl.minimum(num_compressed, max_compressed_tokens)
+    # cp_kv_cache_interleave_size=1: rank r owns compressed positions
+    # r, r + world_size, ... . The local cache stores those positions densely.
+    local_num_compressed = tl.maximum(
+        (num_compressed + DCP_WORLD_SIZE - 1 - DCP_RANK) // DCP_WORLD_SIZE,
+        0,
+    )
     is_decode = token_idx < num_decode_tokens
 
     if is_decode:
-        # --- Decode: block-table lookup → global slot ids + count ---
-        is_valid_token = tl.load(slot_mapping_ptr + token_idx) >= 0
+        # Decode consumes physical slots in this rank's paged cache.
+        is_valid_token = (
+            tl.load(slot_mapping_ptr + token_idx) >= 0 if DCP_WORLD_SIZE == 1 else True
+        )
         req_idx = tl.load(token_to_req_indices_ptr + token_idx)
         count = tl.zeros((), dtype=tl.int32)
         for i in range(0, max_compressed_tokens, BLOCK_SIZE):
-            offset = i + tl.arange(0, BLOCK_SIZE)
-            mask = offset < max_compressed_tokens
-            is_valid = offset < num_compressed
+            local_idx = i + tl.arange(0, BLOCK_SIZE)
+            mask = local_idx < max_compressed_tokens
+            is_valid = local_idx < local_num_compressed
 
-            block_indices = offset // block_size
+            block_indices = local_idx // block_size
             block_numbers = tl.load(
                 block_table_ptr + req_idx * block_table_stride + block_indices,
                 mask=mask & is_valid,
+                other=0,
             )
-            block_offsets = offset % block_size
+            block_offsets = local_idx % block_size
             slot_ids = block_numbers * block_size + block_offsets
             slot_ids = tl.where(is_valid, slot_ids, -1)
             tl.store(
-                global_decode_ptr + token_idx * global_decode_stride + offset,
+                global_decode_ptr + token_idx * global_decode_stride + local_idx,
                 slot_ids,
                 mask=mask,
             )
@@ -415,13 +446,13 @@ def _build_c128a_topk_metadata_kernel(
             tl.where(is_valid_token, count, 0),
         )
     else:
-        # --- Prefill: write local indices ---
+        # Prefill gathers this rank's compressed cache as a dense local array.
         pfx_idx = token_idx - num_decode_tokens
         for i in range(0, max_compressed_tokens, BLOCK_SIZE):
-            offset = i + tl.arange(0, BLOCK_SIZE)
-            mask = offset < max_compressed_tokens
+            local_idx = i + tl.arange(0, BLOCK_SIZE)
+            mask = local_idx < max_compressed_tokens
             tl.store(
-                prefill_local_ptr + pfx_idx * prefill_local_stride + offset,
-                tl.where(offset < num_compressed, offset, -1),
+                prefill_local_ptr + pfx_idx * prefill_local_stride + local_idx,
+                tl.where(local_idx < local_num_compressed, local_idx, -1),
                 mask=mask,
             )

@@ -2178,6 +2178,49 @@ def test_group_and_unify_kv_cache_specs_mixed_page_size_groups():
     assert layer_names == {"mla.0", "mla.1", "swa.0"}
 
 
+def test_dcp_compressor_state_cannot_share_group_with_sharded_swa():
+    """Equal window/block geometry must not erase the replication contract."""
+    swa = new_swa_mla_spec(head_size=1024)
+    state = copy.deepcopy(swa)
+    object.__setattr__(state, "dcp_replicated", True)
+    grouped = group_and_unify_kv_cache_specs(
+        {"mla": new_mla_spec(), "swa": swa, "compressor.state_cache": state}
+    )
+    assert grouped is not None
+    memberships = [set(group.kv_cache_specs) for group in grouped]
+    assert {"swa"} in memberships
+    assert {"compressor.state_cache"} in memberships
+    with pytest.raises(AssertionError, match="Mixed state/KV replication"):
+        SlidingWindowMLASpec.merge([swa, state])
+
+
+@pytest.mark.parametrize(
+    ("block_size", "window", "head_size"),
+    [(4, 8, 2048), (4, 8, 512), (8, 128, 1024)],
+)
+def test_dcp_compressor_capacity_preserves_global_window(block_size, window, head_size):
+    """DCP8 state must retain the TP-sized window; ordinary KV remains sharded."""
+    spec = SlidingWindowMLASpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=head_size,
+        dtype=torch.float32,
+        sliding_window=window,
+        model_version="deepseek_v4",
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        model_config=SimpleNamespace(max_model_len=32768),
+        max_in_flight_tokens=1,
+    )
+    reference_bytes = spec.max_memory_usage_bytes(config)
+    config.parallel_config.decode_context_parallel_size = 8
+    assert spec.max_memory_usage_bytes(config) < reference_bytes
+    state = copy.deepcopy(spec)
+    object.__setattr__(state, "dcp_replicated", True)
+    assert state.max_memory_usage_bytes(config) == reference_bytes
+
+
 def new_indexer_mla_spec(block_size=16):
     # Sparse-attention indexer k_cache: an MLAAttentionSpec with a much smaller
     # page size than the main MLA attention (uint8, small head), so their pages

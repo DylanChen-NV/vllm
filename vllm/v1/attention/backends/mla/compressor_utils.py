@@ -18,6 +18,9 @@ def _compressed_slot_mapping_kernel(
     block_table_stride,
     block_size,
     COMPRESS_RATIO: tl.constexpr,
+    DCP_RANK: tl.constexpr,
+    DCP_WORLD_SIZE: tl.constexpr,
+    CP_KV_CACHE_INTERLEAVE_SIZE: tl.constexpr,
     PAD_ID: tl.constexpr,
     TRITON_BLOCK_SIZE: tl.constexpr,
 ):
@@ -38,15 +41,28 @@ def _compressed_slot_mapping_kernel(
         is_valid = (pos + 1) % COMPRESS_RATIO == 0
         pos_after_compress = pos // COMPRESS_RATIO
 
-        block_ids = pos_after_compress // block_size
+        # Compression boundaries are global. Shard compressed positions
+        # using the same virtual-block mapping as the regular DCP slot mapper.
+        virtual_block_size = block_size * DCP_WORLD_SIZE
+        virtual_block_ids = pos_after_compress // virtual_block_size
+        virtual_block_offsets = pos_after_compress % virtual_block_size
+        is_local = (
+            virtual_block_offsets // CP_KV_CACHE_INTERLEAVE_SIZE
+        ) % DCP_WORLD_SIZE == DCP_RANK
+        local_block_offsets = (
+            virtual_block_offsets // (DCP_WORLD_SIZE * CP_KV_CACHE_INTERLEAVE_SIZE)
+        ) * CP_KV_CACHE_INTERLEAVE_SIZE + (
+            virtual_block_offsets % CP_KV_CACHE_INTERLEAVE_SIZE
+        )
+
+        block_ids = virtual_block_ids + local_block_offsets // block_size
         block_numbers = tl.load(
             block_table_ptr + batch_idx * block_table_stride + block_ids,
-            mask=mask & is_valid,
+            mask=mask & is_valid & is_local,
+            other=0,
         )
-        slot_ids = block_numbers * block_size + pos_after_compress % block_size
-
-        # NOTE
-        slot_ids = tl.where(is_valid, slot_ids, PAD_ID)
+        slot_ids = block_numbers * block_size + local_block_offsets % block_size
+        slot_ids = tl.where(is_valid & is_local, slot_ids, PAD_ID)
         tl.store(slot_mapping_ptr + query_start + offset, slot_ids, mask=mask)
 
 
@@ -58,7 +74,16 @@ def get_compressed_slot_mapping(
     block_size: int,
     compress_ratio: int,
     out: torch.Tensor | None = None,
+    dcp_rank: int = 0,
+    dcp_world_size: int = 1,
+    cp_kv_cache_interleave_size: int = 1,
 ) -> torch.Tensor:
+    if dcp_world_size > 1 and cp_kv_cache_interleave_size != 1:
+        raise NotImplementedError(
+            "DCP compressed slot mapping currently supports only "
+            "cp_kv_cache_interleave_size=1."
+        )
+
     if out is not None:
         # Guard: for padded / invalid sequences.
         # Negative positions produce bogus block indices that lead to illegal memory
@@ -80,6 +105,9 @@ def get_compressed_slot_mapping(
         block_table.stride(0),
         block_size,
         compress_ratio,
+        DCP_RANK=dcp_rank,
+        DCP_WORLD_SIZE=dcp_world_size,
+        CP_KV_CACHE_INTERLEAVE_SIZE=cp_kv_cache_interleave_size,
         PAD_ID=-1,
         TRITON_BLOCK_SIZE=1024,
     )

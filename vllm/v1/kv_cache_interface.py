@@ -650,6 +650,7 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
     alignment: int | None = None  # Default to None for no padding.
     compress_ratio: int = 1
     model_version: str | None = None
+    dcp_replicated: bool = False
 
     def __post_init__(self):
         _apply_alignment_padding(self)
@@ -657,6 +658,24 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
     @property
     def storage_block_size(self) -> int:
         return self.block_size // self.compress_ratio
+
+    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+        if self.model_version != "deepseek_v4":
+            return super().max_memory_usage_bytes(vllm_config)
+
+        # DCP stripes logical tokens across ranks. The scheduler models one
+        # physical page as block_size * dcp_world_size logical tokens.
+        dcp_world_size = (
+            1
+            if self.dcp_replicated
+            else vllm_config.parallel_config.decode_context_parallel_size
+        )
+        num_tokens = min(
+            self.sliding_window - 1 + vllm_config.max_in_flight_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        max_blocks = cdiv(num_tokens, self.block_size * dcp_world_size) + 1
+        return max_blocks * self.page_size_bytes
 
     @property
     def real_page_size_bytes(self) -> int:
@@ -681,6 +700,8 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
             "All attention layers in the same KV cache group must be "
             "SlidingWindowMLASpec."
         )
+        replicated_set = {spec.dcp_replicated for spec in specs}
+        assert len(replicated_set) == 1, "Mixed state/KV replication"
         cache_dtype_str_set = set(spec.cache_dtype_str for spec in specs)
         compress_ratio_set = set(spec.compress_ratio for spec in specs)
         model_version_set = set(spec.model_version for spec in specs)
@@ -708,6 +729,7 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
             cache_dtype_str=cache_dtype_str_set.pop(),
             compress_ratio=compress_ratio_set.pop(),
             model_version=model_version_set.pop(),
+            dcp_replicated=replicated_set.pop(),
         )
 
     def is_uniform_with_collection(
@@ -715,6 +737,7 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
     ) -> bool:
         return all(
             isinstance(spec, SlidingWindowMLASpec)
+            and spec.dcp_replicated == self.dcp_replicated
             and spec.sliding_window == self.sliding_window
             for spec in kv_cache_specs.values()
         )
