@@ -1192,6 +1192,9 @@ package_data = {
     "vllm": [
         "py.typed",
         "libs/*.so*",
+        "_ds4_comm_v3/*.so*",
+        "_ds4_comm_v3/*.json",
+        "_ds4_comm_v3/licenses/*",
         "model_executor/layers/fused_moe/configs/*.json",
         "model_executor/layers/quantization/utils/configs/*.json",
         "entrypoints/serve/instrumentator/static/*.js",

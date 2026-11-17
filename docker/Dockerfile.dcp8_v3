@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1.7
+ARG BASE_IMAGE=iseekyan/verl@sha256:486b15962fd255e9a7fc5ea5162e0b05cb7f289eb080196e22faffb008d2c8a9
+FROM ${BASE_IMAGE}
+
+ARG SOURCE_COMMIT
+ARG CUDA_ARCHITECTURES=90
+ARG MAX_JOBS=8
+ENV VIRTUAL_ENV=/opt/ds4-venv
+ENV PATH=/opt/ds4-venv/bin:${PATH}
+WORKDIR /opt/ds4-source
+COPY vllm/ ./vllm/
+COPY csrc/ds4_comm_v3/ ./csrc/ds4_comm_v3/
+COPY tools/build_ds4_comm.py ./tools/build_ds4_comm.py
+COPY tools/install_ds4_source.py ./tools/install_ds4_source.py
+RUN ln -s /opt/ds4-venv .venv && \
+    .venv/bin/python tools/build_ds4_comm.py \
+      --source-commit "${SOURCE_COMMIT}" \
+      --cuda-architectures "${CUDA_ARCHITECTURES}" --jobs "${MAX_JOBS}" && \
+    .venv/bin/python tools/install_ds4_source.py --source-commit "${SOURCE_COMMIT}"
+LABEL ai.ds4.source.commit="${SOURCE_COMMIT}"
+WORKDIR /workspace

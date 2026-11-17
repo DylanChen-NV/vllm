@@ -1,0 +1,3 @@
+*.so*
+runtime_manifest.json
+licenses/

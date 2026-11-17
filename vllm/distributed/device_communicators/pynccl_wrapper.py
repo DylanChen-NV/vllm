@@ -354,7 +354,9 @@ class NCCLLibrary:
     path_to_dict_mapping: dict[str, dict[str, Any]] = {}
 
     def __init__(self, so_file: str | None = None):
-        so_file = so_file or find_nccl_library()
+        from .ds4_collectives import select_nccl_library
+
+        so_file = select_nccl_library(so_file) or find_nccl_library()
 
         try:
             if so_file not in NCCLLibrary.path_to_dict_mapping:
@@ -447,6 +449,11 @@ class NCCLLibrary:
     def ncclCommInitRank(
         self, world_size: int, unique_id: ncclUniqueId, rank: int
     ) -> ncclComm_t:
+        from .ds4_collectives import configured_init_rank
+
+        configured = configured_init_rank(self, world_size, unique_id, rank)
+        if configured is not None:
+            return configured
         comm = ncclComm_t()
         self.NCCL_CHECK(
             self._funcs["ncclCommInitRank"](

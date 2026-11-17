@@ -83,9 +83,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         self.pynccl_comm: PyNcclCommunicator | None = None
         if self.world_size > 1:
-            self.pynccl_comm = PyNcclCommunicator(
-                group=self.cpu_group if tcp_store_group is None else tcp_store_group,
-                device=self.device,
+            from .ds4_collectives import create_communicator
+
+            self.pynccl_comm = create_communicator(
+                self.cpu_group if tcp_store_group is None else tcp_store_group,
+                self.device,
+                unique_name,
+                self.world_size,
             )
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)

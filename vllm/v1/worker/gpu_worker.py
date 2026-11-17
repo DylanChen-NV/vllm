@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import timedelta
 from types import NoneType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import regex as re
@@ -303,6 +303,9 @@ class Worker(WorkerBase):
 
     @instrument(span_name="Init device")
     def init_device(self):
+        from vllm.distributed.device_communicators.ds4_collectives import configure
+
+        configure(self.vllm_config)
         if self.device_config.device_type == "cuda":
             # This env var set by Ray causes exceptions with graph building.
             os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
@@ -368,7 +371,9 @@ class Worker(WorkerBase):
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
 
-            current_platform.check_if_supports_dtype(self.model_config.dtype)
+            current_platform.check_if_supports_dtype(
+                cast(torch.dtype, self.model_config.dtype)
+            )
 
             # Initialize the distributed environment BEFORE taking
             # memory snapshot
@@ -446,7 +451,7 @@ class Worker(WorkerBase):
             self.weight_transfer_engine = WeightTransferEngineFactory.create_engine(
                 self.vllm_config.weight_transfer_config,
                 self.vllm_config,
-                self.device,
+                cast(torch.device, self.device),
                 self.model_runner.get_model(),
             )
 
@@ -793,7 +798,9 @@ class Worker(WorkerBase):
 
         if self.use_v2_model_runner:
             # V2: Run full execute_model + sample_tokens to JIT compile triton kernels.
-            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+            warmup_kernels(
+                cast(Any, self.model_runner), self.execute_model, self.sample_tokens
+            )
         elif get_pp_group().is_last_rank:
             # V1: Warm up sampler and preallocate memory buffer for logits and other
             # sampling related tensors of max possible shape to avoid memory
@@ -1019,7 +1026,7 @@ class Worker(WorkerBase):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        return self.model_runner.sample_tokens(grammar_output)
+        return cast(Any, self.model_runner).sample_tokens(grammar_output)
 
     @torch.inference_mode()
     @with_gpu_sync_check

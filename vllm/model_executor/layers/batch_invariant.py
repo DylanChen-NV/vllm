@@ -3,7 +3,7 @@
 import math
 import os
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -951,7 +951,7 @@ def enable_batch_invariant_mode():
     _batch_invariant_LIB.impl(
         "aten::bmm", bmm_batch_invariant, key, allow_override=True
     )
-    torch.bmm = bmm_batch_invariant
+    cast(Any, torch).bmm = bmm_batch_invariant
 
     reduced_precision_val = (
         (False, False) if is_torch_equal_or_newer("2.10.0") else False
@@ -985,6 +985,11 @@ def override_envs_for_invariance():
 
     # torch.compile settings
     os.environ["VLLM_USE_AOT_COMPILE"] = "0"
+    from vllm.distributed.device_communicators.ds4_collectives import (
+        after_batch_invariance,
+    )
+
+    after_batch_invariance()
 
 
 def init_batch_invariance():
@@ -995,5 +1000,5 @@ def init_batch_invariance():
 
         # Disable TF32 for batch invariance - it causes non-deterministic rounding
         torch.backends.cuda.matmul.fp32_precision = "ieee"
-        torch.backends.cudnn.conv.fp32_precision = "ieee"
-        torch.backends.cudnn.rnn.fp32_precision = "ieee"
+        cast(Any, torch.backends.cudnn).conv.fp32_precision = "ieee"
+        cast(Any, torch.backends.cudnn.rnn).fp32_precision = "ieee"

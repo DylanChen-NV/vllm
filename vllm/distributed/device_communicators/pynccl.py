@@ -4,6 +4,7 @@
 
 # ===================== import region =====================
 import threading
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -58,6 +59,8 @@ def register_nccl_symmetric_ops(pynccl_comm):
 
 
 class PyNcclCommunicator:
+    _ds4_collectives: Any = None
+
     def __init__(
         self,
         group: ProcessGroup | StatelessProcessGroup,
@@ -155,6 +158,9 @@ class PyNcclCommunicator:
             # thread proceeds, the graphs drop, and the abort returns.
             def _abort():
                 with torch.accelerator.device_index(self.device.index):
+                    from .ds4_collectives import release_communicator
+
+                    release_communicator(self)
                     self.nccl.ncclCommAbort(self.comm)
 
             abort_thread = threading.Thread(target=_abort, daemon=True)
@@ -166,12 +172,17 @@ class PyNcclCommunicator:
     def all_reduce(
         self,
         in_tensor: torch.Tensor,
-        out_tensor: torch.Tensor = None,
-        op: ReduceOp = ReduceOp.SUM,
+        out_tensor: torch.Tensor | None = None,
+        op: Any = ReduceOp.SUM,
         stream=None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | None:
         if self.disabled:
             return None
+        routes = getattr(self, "_ds4_collectives", None)
+        if routes is not None:
+            fast = routes.all_reduce(in_tensor, out_tensor, op, stream)
+            if fast is not None:
+                return fast
         # nccl communicator created on a specific device
         # will only work on tensors on the same device
         # otherwise it will cause "illegal memory access"
@@ -200,6 +211,11 @@ class PyNcclCommunicator:
         self, output_tensor: torch.Tensor, input_tensor: torch.Tensor, stream=None
     ):
         if self.disabled:
+            return
+        routes = getattr(self, "_ds4_collectives", None)
+        if routes is not None and routes.transfer(
+            output_tensor, input_tensor, "ag", stream=stream
+        ):
             return
         # nccl communicator created on a specific device
         # will only work on tensors on the same device
@@ -258,10 +274,15 @@ class PyNcclCommunicator:
         self,
         output_tensor: torch.Tensor,
         input_tensor: torch.Tensor,
-        op: ReduceOp = ReduceOp.SUM,
+        op: Any = ReduceOp.SUM,
         stream=None,
     ):
         if self.disabled:
+            return
+        routes = getattr(self, "_ds4_collectives", None)
+        if routes is not None and routes.transfer(
+            output_tensor, input_tensor, "rs", op, stream
+        ):
             return
         # nccl communicator created on a specific device
         # will only work on tensors on the same device
@@ -287,7 +308,7 @@ class PyNcclCommunicator:
         output_tensor: torch.Tensor,
         input_tensor: torch.Tensor,
         sizes: list[int],
-        op: ReduceOp = ReduceOp.SUM,
+        op: Any = ReduceOp.SUM,
         stream=None,
     ):
         if self.disabled:
