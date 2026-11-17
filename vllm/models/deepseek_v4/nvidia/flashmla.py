@@ -29,6 +29,12 @@ from vllm.models.deepseek_v4.sparse_mla import (
 )
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
+from vllm.v1.attention.ops.dcp_comm_fused import (
+    combine_into_output as _fused_dcp_combine_into_output,
+)
+from vllm.v1.attention.ops.dcp_comm_fused import (
+    eligible as _fused_dcp_eligible,
+)
 from vllm.v1.attention.ops.flashmla import (
     flash_mla_sparse_fwd,
     flash_mla_with_kvcache,
@@ -176,6 +182,14 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
         swa_only = self.compress_ratio <= 1
         dcp_enabled = self.dcp_world_size > 1
+        fused_decode = dcp_enabled and _fused_dcp_eligible(
+            self.dcp_manager,
+            q,
+            output,
+            self.n_local_heads,
+            swa_metadata.num_decode_tokens,
+            swa_metadata.num_prefills,
+        )
         kernel_sink: torch.Tensor | None = self.attn_sink
         kernel_output = output
         kernel_lse: torch.Tensor | None = None
@@ -197,11 +211,12 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 gathered_q[:, gathered_heads:].zero_()
             q = gathered_q
             kernel_output = torch.empty_like(q)
-            kernel_lse = torch.empty(
-                (q.shape[0], q.shape[1]),
-                dtype=torch.float32,
-                device=q.device,
-            )
+            if not fused_decode:
+                kernel_lse = torch.empty(
+                    (q.shape[0], q.shape[1]),
+                    dtype=torch.float32,
+                    device=q.device,
+                )
             # Sink is applied once after the global DCP softmax merge.
             kernel_sink = None
 
@@ -214,6 +229,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         num_decodes = swa_metadata.num_decodes
         num_prefills = swa_metadata.num_prefills
         num_decode_tokens = swa_metadata.num_decode_tokens
+        decode_lse = None
 
         if num_prefills > 0:
             self._forward_prefill(
@@ -230,7 +246,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 swa_metadata=swa_metadata,
             )
         if num_decodes > 0:
-            self._forward_decode(
+            decode_lse = self._forward_decode(
                 q=q[:num_decode_tokens],
                 kv_cache=self_kv_cache,
                 swa_metadata=swa_metadata,
@@ -244,6 +260,17 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             )
 
         if dcp_enabled:
+            assert self.dcp_manager is not None
+            if fused_decode:
+                assert decode_lse is not None
+                _fused_dcp_combine_into_output(
+                    kernel_output[:, : self.dcp_num_heads],
+                    decode_lse[:, : self.dcp_num_heads],
+                    self.dcp_manager.group,
+                    self.attn_sink[: self.n_local_heads],
+                    output,
+                )
+                return
             assert kernel_lse is not None
             assert self.dcp_manager is not None
             partial_output = kernel_output[:, : self.dcp_num_heads]
@@ -275,7 +302,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         output: torch.Tensor,
         lse_output: torch.Tensor | None,
         attn_sink: torch.Tensor | None,
-    ) -> None:
+    ) -> torch.Tensor | None:
         decode_kernel = envs.VLLM_DS4_DECODE_KERNEL.lower()
         if decode_kernel == "sparse":
             if self.dcp_world_size > 1:
@@ -291,7 +318,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 swa_only=swa_only,
                 output=output,
             )
-            return
+            return None
         if decode_kernel != "paged":
             # envs validates this eagerly; keep the dispatch fail-closed if a
             # test or embedding overrides the value after initialization.
@@ -390,6 +417,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         )
         if lse_output is not None:
             lse_output.copy_(lse.squeeze(-1))
+        return lse.squeeze(-1)
 
     def _forward_decode_sparse(
         self,

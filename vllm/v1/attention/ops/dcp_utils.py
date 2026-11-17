@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import torch
 
@@ -18,6 +18,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.attention.ops.common import cp_lse_ag_out_ar, cp_lse_ag_out_rs
 from vllm.v1.attention.ops.dcp_alltoall import dcp_a2a_lse_reduce
+from vllm.v1.attention.ops.dcp_comm_fused import ENABLED as _COMM_OPT_ENABLED
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 logger = init_logger(__name__)
@@ -189,6 +190,12 @@ def reserve_query_head_storage(
     """Reserve backing storage for fixed-head decode kernels."""
     assert query.ndim == 3
     assert query.shape[1] <= padded_num_heads
+    if (
+        _COMM_OPT_ENABLED
+        and query.shape[1] == padded_num_heads
+        and query.is_contiguous()
+    ):
+        return query
     padded = query.new_empty((query.shape[0], padded_num_heads, query.shape[2]))
     padded.resize_(query.shape)
     padded.copy_(query)
@@ -665,10 +672,13 @@ class MLADCPManager:
             if use_pcp
             else cp_lse_ag_out_rs
         )
-        return functools.partial(
-            combine_fn,
-            cp_group=self.group,
-            is_lse_base_on_e=is_lse_base_on_e,
+        return cast(
+            DCPCombine,
+            functools.partial(
+                cast(Callable[..., Any], combine_fn),
+                cp_group=self.group,
+                is_lse_base_on_e=is_lse_base_on_e,
+            ),
         )
 
     def _init_query_gather(
