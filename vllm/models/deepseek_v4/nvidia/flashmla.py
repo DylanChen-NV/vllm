@@ -84,6 +84,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
     """FlashMLA sparse MLA attention layer for DeepSeek V4 (CUDA)."""
 
     backend_cls = DeepseekV4FlashMLABackend
+    DCP_PREFILL_QUERY_TILE = 8192
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -136,12 +137,16 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # Get SWA and indexer metadata from forward context
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
+        local_buffers = (
+            self.eager_scratch_pool is not None
+            and self.eager_scratch_pool.prefill_memory_opt
+        )
 
         if attn_metadata is None:
             # Warmup dummy run: no real metadata. Reserve the same bf16
             # gather workspace _forward_prefill would; the dequantize / topk
             # / sparse_fwd kernels are skipped this step.
-            dcp_profile_scratch = None
+            dcp_profile_scratch: torch.Tensor | list[torch.Tensor] | None = None
             if (
                 self.dcp_world_size > 1
                 and self.dcp_manager is not None
@@ -150,14 +155,43 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 # skip_attn profiling omits Q gather and the output/RS buffers.
                 # Keep their peak live bytes through the workspace reservation.
                 tokens, _, head_dim = q.shape
+                if local_buffers:
+                    tokens = min(tokens, self.DCP_PREFILL_QUERY_TILE)
                 heads = max(self.n_local_heads * self.dcp_world_size, self.padded_heads)
-                values = tokens * head_dim * (3 * heads + self.n_local_heads)
-                lses = tokens * heads * (self.dcp_world_size + 2)
-                dcp_profile_scratch = torch.empty(
-                    values * q.element_size() + lses * torch.float32.itemsize,
-                    dtype=torch.uint8,
-                    device=q.device,
+                # Packed prefill merging releases gathered Q before allocating
+                # the head-major RS input. The two global-head buffers coexist
+                # either during attention or weighting, never all three.
+                global_buffers = 2 if local_buffers else 3
+                values = (
+                    tokens * head_dim * (global_buffers * heads + self.n_local_heads)
                 )
+                lses = tokens * heads * (self.dcp_world_size + 2)
+                if local_buffers:
+                    # Match actual allocation sizes. A single synthetic 17GiB
+                    # block can OOM on fragmented heaps where the real two
+                    # 8GiB buffers and local RS shard fit independently.
+                    dcp_profile_scratch = [
+                        torch.empty(
+                            (tokens, heads, head_dim), dtype=q.dtype, device=q.device
+                        )
+                        for _ in range(global_buffers)
+                    ]
+                    dcp_profile_scratch.append(
+                        torch.empty(
+                            (tokens, self.n_local_heads, head_dim),
+                            dtype=q.dtype,
+                            device=q.device,
+                        )
+                    )
+                    dcp_profile_scratch.append(
+                        torch.empty(lses, dtype=torch.float32, device=q.device)
+                    )
+                else:
+                    dcp_profile_scratch = torch.empty(
+                        values * q.element_size() + lses * torch.float32.itemsize,
+                        dtype=torch.uint8,
+                        device=q.device,
+                    )
             swa_only = self.compress_ratio <= 1
             N = (
                 0
@@ -200,14 +234,37 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
         swa_only = self.compress_ratio <= 1
         dcp_enabled = self.dcp_world_size > 1
-        fused_decode = dcp_enabled and _fused_dcp_eligible(
+        fused_combine = dcp_enabled and _fused_dcp_eligible(
             self.dcp_manager,
             q,
             output,
             self.n_local_heads,
             swa_metadata.num_decode_tokens,
             swa_metadata.num_prefills,
+            allow_prefill=local_buffers,
         )
+        if local_buffers and not fused_combine:
+            raise RuntimeError("Compact DCP buffers require native fused AG/RS merging")
+        if local_buffers and swa_metadata.num_prefills:
+            # Keep projected local Q and final local O for the batch, while
+            # gathering/computing/merging only a bounded query tile at a time.
+            # KV gathers and index mapping stay request-local and unchanged.
+            decode_tokens = swa_metadata.num_decode_tokens
+            self._forward_prefill(
+                q=q[decode_tokens:],
+                positions=positions[decode_tokens:],
+                compressed_k_cache=self.kv_cache if not swa_only else None,
+                swa_k_cache=self.swa_cache_layer.kv_cache,
+                output=output[decode_tokens:],
+                lse_output=None,
+                attn_sink=None,
+                attn_metadata=flashmla_metadata,
+                swa_metadata=swa_metadata,
+            )
+            if decode_tokens == 0:
+                return
+            q = q[:decode_tokens]
+            output = output[:decode_tokens]
         kernel_sink: torch.Tensor | None = self.attn_sink
         kernel_output = output
         kernel_lse: torch.Tensor | None = None
@@ -229,7 +286,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 gathered_q[:, gathered_heads:].zero_()
             q = gathered_q
             kernel_output = torch.empty_like(q)
-            if not fused_decode:
+            if not fused_combine or (swa_metadata.num_prefills and not local_buffers):
                 kernel_lse = torch.empty(
                     (q.shape[0], q.shape[1]),
                     dtype=torch.float32,
@@ -245,7 +302,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
         # Split prefill and decode
         num_decodes = swa_metadata.num_decodes
-        num_prefills = swa_metadata.num_prefills
+        num_prefills = 0 if local_buffers else swa_metadata.num_prefills
         num_decode_tokens = swa_metadata.num_decode_tokens
         decode_lse = None
 
@@ -279,11 +336,16 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
         if dcp_enabled:
             assert self.dcp_manager is not None
-            if fused_decode:
-                assert decode_lse is not None
+            if local_buffers:
+                # The caller owns local Q; these are the only references to
+                # the full gathered Q. Same-stream reuse is safe after MLA.
+                del q, gathered_q
+            if fused_combine:
+                combined_lse = kernel_lse if kernel_lse is not None else decode_lse
+                assert combined_lse is not None
                 _fused_dcp_combine_into_output(
                     kernel_output[:, : self.dcp_num_heads],
-                    decode_lse[:, : self.dcp_num_heads],
+                    combined_lse[:, : self.dcp_num_heads],
                     self.dcp_manager.group,
                     self.attn_sink[: self.n_local_heads],
                     output,
@@ -821,6 +883,41 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     chunk_N,
                     out=(combined_indices_out, combined_lens_out),
                 )
+            if (
+                self.eager_scratch_pool is not None
+                and self.eager_scratch_pool.prefill_memory_opt
+            ):
+                assert self.dcp_manager is not None
+                assert self.dcp_manager.query_gather is not None
+                for start in range(
+                    int(query_start), int(query_end), self.DCP_PREFILL_QUERY_TILE
+                ):
+                    end = min(start + self.DCP_PREFILL_QUERY_TILE, int(query_end))
+                    begin = start - int(query_start)
+                    length = end - start
+                    gathered_q = self.dcp_manager.query_gather(q[start:end])
+                    partial = torch.empty_like(gathered_q)
+                    result = flash_mla_sparse_fwd(
+                        q=gathered_q,
+                        kv=kv.view(-1, 1, q.shape[-1]),
+                        indices=combined_indices[begin : begin + length].unsqueeze(1),
+                        sm_scale=self.scale,
+                        attn_sink=None,
+                        topk_length=combined_lens[begin : begin + length],
+                        out=partial,
+                    )
+                    del gathered_q
+                    _fused_dcp_combine_into_output(
+                        partial,
+                        result[2],
+                        self.dcp_manager.group,
+                        self.attn_sink[: self.n_local_heads],
+                        output[start:end],
+                    )
+                    # Do not retain the previous tile through the next MLA
+                    # allocation (result includes partial and its LSE).
+                    del partial, result
+                continue
             result = flash_mla_sparse_fwd(
                 q=q[query_start:query_end],
                 kv=kv.view(-1, 1, q.shape[-1]),

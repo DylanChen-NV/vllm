@@ -399,11 +399,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # Pre-allocate attention output with FlashMLA-padded head count.
-        # The op writes into `o_padded`; we slice to n_local_heads after.
+        # DCP consumes only the local shard after merging. FlashMLA's padded
+        # global-head output is allocated inside forward_mqa separately.
         num_tokens = hidden_states.shape[0]
+        local_buffers = (
+            self.eager_scratch_pool is not None
+            and self.eager_scratch_pool.prefill_memory_opt
+        )
         o_padded = torch.empty(
-            (num_tokens, self.padded_heads, self.head_dim),
+            (
+                num_tokens,
+                self.n_local_heads if local_buffers else self.padded_heads,
+                self.head_dim,
+            ),
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
@@ -575,7 +583,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
         ),
     ) -> torch.Tensor:
+        local_buffers = (
+            self.eager_scratch_pool is not None
+            and self.eager_scratch_pool.prefill_memory_opt
+        )
         if not isinstance(attn_metadata, dict):
+            if local_buffers:
+                assert self.eager_scratch_pool is not None
+                q_out = self.eager_scratch_pool.q_out(q.shape[0])
+                q_out.copy_(q)
+                return q_out
             # Profile run: kernel doesn't fire; produce a padded tensor so
             # downstream FlashMLA gets the right shape.
             if self.n_local_heads < self.padded_heads:
@@ -621,7 +638,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     swa_metadata.slot_mapping,
                     positions,
                     cos_sin_cache,
-                    self.padded_heads,
+                    self.n_local_heads if local_buffers else self.padded_heads,
                     self.eps,
                     swa_metadata.block_size,
                 )

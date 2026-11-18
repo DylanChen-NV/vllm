@@ -120,6 +120,33 @@ def rmsnorm_no_weight(x: torch.Tensor, eps: float) -> torch.Tensor:
     return xf * torch.rsqrt(variance + eps)
 
 
+@pytest.mark.parametrize("num_tokens", [16, 257, 8193, 131072])
+def test_dcp_local_heads_match_padded_native_dispatch(num_tokens):
+    """Removing DCP padding must preserve Q and every FP8 cache byte exactly."""
+    torch.manual_seed(19)
+    q = torch.randn(num_tokens, 8, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    kv = torch.randn(num_tokens, HEAD_DIM, dtype=q.dtype, device=q.device)
+    positions = torch.arange(num_tokens, dtype=torch.int64, device=q.device)
+    cos_sin = make_cos_sin_cache(num_tokens, ROPE_DIM, torch.float32, q.device)
+    # Cover DP padding and invalid insert slots as well as the reduced-grid
+    # native dispatch used for a full 128K prefill.
+    slots = positions[:-3].clone()
+    slots[::13] = -1
+    block_size = 64
+    blocks = (num_tokens + block_size - 1) // block_size
+    old_cache = torch.zeros(
+        blocks, block_size * HEAD_BYTES, dtype=torch.uint8, device=q.device
+    )
+    new_cache = old_cache.clone()
+    old = torch.empty(num_tokens, 64, HEAD_DIM, dtype=q.dtype, device=q.device)
+    new = torch.empty_like(q)
+    op = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_out
+    op(q, kv, old, old_cache, slots, positions, cos_sin, 64, 1e-6, block_size)
+    op(q, kv, new, new_cache, slots, positions, cos_sin, 8, 1e-6, block_size)
+    torch.testing.assert_close(new, old[:, :8], rtol=0, atol=0)
+    torch.testing.assert_close(new_cache, old_cache, rtol=0, atol=0)
+
+
 # ── Dispatch to the CUDA op (skip test cleanly if it isn't built in) ─────────
 
 

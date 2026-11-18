@@ -21,12 +21,21 @@ ENABLED = (
 USED = False
 
 
-def eligible(manager, query, output, local_heads, decode_tokens, num_prefills):
+def eligible(
+    manager,
+    query,
+    output,
+    local_heads,
+    decode_tokens,
+    num_prefills,
+    *,
+    allow_prefill=False,
+):
     if (
         not ENABLED
         or manager is None
-        or num_prefills
-        or decode_tokens != query.shape[0]
+        or (num_prefills and not allow_prefill)
+        or (not num_prefills and decode_tokens != query.shape[0])
     ):
         return False
     if query.dtype != torch.bfloat16 or output.dtype != torch.bfloat16:

@@ -27,12 +27,14 @@ class DeepseekV4EagerScratchPool:
         index_q_head_dim: int,
         index_topk: int,
         device: torch.device | str,
+        local_q_heads: int | None = None,
     ) -> None:
         self.max_num_tokens = max_num_tokens
         self.compressor_workspace: CompressorWorkspace | None = None
         self.index_topk = index_topk
+        self.prefill_memory_opt = local_q_heads is not None
         self._q = torch.empty(
-            (max_num_tokens, padded_q_heads, q_head_dim),
+            (max_num_tokens, local_q_heads or padded_q_heads, q_head_dim),
             dtype=torch.bfloat16,
             device=device,
         )

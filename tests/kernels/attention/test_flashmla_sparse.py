@@ -4,6 +4,48 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize("tokens", [8193, 131072])
+def test_dcp_prefill_query_tiles_match_full_sparse_attention(tokens):
+    """Bounded Q tiles must preserve both native output and FP32 LSE exactly."""
+    from vllm.v1.attention.ops.flashmla import flash_mla_sparse_fwd
+
+    torch.manual_seed(53)
+    q = torch.randn(tokens, 64, 512, dtype=torch.bfloat16, device="cuda")
+    kv = torch.randn(257, 1, 512, dtype=q.dtype, device=q.device)
+    indices = torch.randint(
+        0, 257, (tokens, 1, 128), dtype=torch.int32, device=q.device
+    )
+    lengths = torch.full((tokens,), 128, dtype=torch.int32, device=q.device)
+    lengths[::17] = 0
+    output = torch.empty_like(q)
+    reference = flash_mla_sparse_fwd(
+        q=q,
+        kv=kv,
+        indices=indices,
+        sm_scale=512**-0.5,
+        attn_sink=None,
+        topk_length=lengths,
+        out=output,
+    )
+    for start in range(0, tokens, 8192):
+        end = min(start + 8192, tokens)
+        tile = flash_mla_sparse_fwd(
+            q=q[start:end],
+            kv=kv,
+            indices=indices[start:end],
+            sm_scale=512**-0.5,
+            attn_sink=None,
+            topk_length=lengths[start:end],
+            out=torch.empty_like(q[start:end]),
+        )
+        torch.testing.assert_close(
+            tile[0], reference[0][start:end], rtol=0, atol=0, equal_nan=True
+        )
+        torch.testing.assert_close(
+            tile[2], reference[2][start:end], rtol=0, atol=0, equal_nan=True
+        )
+
+
 def test_deepseek_v4_c128a_dynamic_topk_packed_buffers():
     from vllm.models.deepseek_v4.sparse_mla import build_c128a_topk_metadata
 
@@ -288,7 +330,9 @@ def test_deepseek_v4_batch_invariant_identical_shapes_stay_request_local(
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
     query_len = 2
-    offsets = torch.arange(0, (batch_size + 1) * query_len, query_len, dtype=torch.int32)
+    offsets = torch.arange(
+        0, (batch_size + 1) * query_len, query_len, dtype=torch.int32
+    )
     seq_lens = torch.full((batch_size,), seq_len, dtype=torch.int32)
     decode_plan = _batch_invariant_decode_request_ranges(
         offsets, seq_lens, batch_size, compress_ratio=4, window_size=128
@@ -304,9 +348,7 @@ def test_deepseek_v4_batch_invariant_identical_shapes_stay_request_local(
         block_size=64,
         num_prefills=batch_size,
         prefill_seq_lens_cpu=seq_lens,
-        prefill_query_lens_cpu=torch.full(
-            (batch_size,), query_len, dtype=torch.int32
-        ),
+        prefill_query_lens_cpu=torch.full((batch_size,), query_len, dtype=torch.int32),
         prefill_window_size=128,
     )
     assert _batch_invariant_prefill_chunk_plan(metadata, 4, 128) == [

@@ -1107,6 +1107,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         )
 
         memory_stage = compressor_memory_stage(vllm_config)
+        from vllm.models.deepseek_v4.prefill_memory import prefill_memory_enabled
+
+        prefill_memory_opt = prefill_memory_enabled(vllm_config, memory_stage)
         if not vllm_config.parallel_config.use_ubatching:
             # TODO: support dbo if needed
             # this requires the buffer to have ubatch dim
@@ -1118,6 +1121,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 config.index_head_dim,
                 config.index_topk,
                 current_platform.device_type,
+                local_q_heads=8 if prefill_memory_opt else None,
             )
             if memory_stage:
                 self.eager_scratch_pool.compressor_workspace = CompressorWorkspace(
