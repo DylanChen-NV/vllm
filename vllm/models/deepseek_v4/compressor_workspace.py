@@ -103,19 +103,14 @@ class CompressorWorkspace:
             model_tokens,
             TAIL=self.tail_slots,
         )
-        boundary = any(
-            int(start) % 128 + int(length) >= 128
-            for start, length in zip(
-                batch.num_computed_tokens_np[:num_reqs],
-                batch.num_scheduled_tokens[:num_reqs],
-            )
-        )
         return CompressorMetadata(
             block_table=self.block_table,
             slot_mapping=self.slot_mapping[:model_tokens],
             block_size=1,
             token_to_req_indices=self.token_to_req[:model_tokens],
-            c128_boundary=boundary,
+            # V2 CPU positions are upper bounds during async scheduling.
+            # The compression kernel checks the exact GPU token positions.
+            c128_boundary=None,
             request_indices=self.request_indices,
             query_start_loc=batch.query_start_loc[: num_reqs + 1],
             seq_lens=batch.seq_lens[:num_reqs],

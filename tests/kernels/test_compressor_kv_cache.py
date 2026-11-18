@@ -14,7 +14,8 @@ These tests cover:
 
 import math
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -35,6 +36,96 @@ from vllm.models.deepseek_v4.compressor import _get_c128_boundary
 from vllm.platforms import current_platform
 
 from .test_fused_indexer_q_rope_quant import quantize_to_mxfp4
+
+
+@pytest.mark.parametrize("stage", [1, 2])
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA compact workspace")
+def test_compact_compressor_uses_gpu_boundary_with_async_cpu_upper_bound(stage):
+    """A CPU upper bound past a C128 boundary must not suppress its GPU write."""
+    from vllm.config import CUDAGraphMode
+    from vllm.models.deepseek_v4.compressor import DeepseekCompressor
+    from vllm.models.deepseek_v4.compressor_workspace import (
+        METADATA_KEY,
+        CompressorWorkspace,
+    )
+    from vllm.models.deepseek_v4.nvidia.ops.sparse_attn_compress_cutedsl import (
+        compress_norm_rope_store_cutedsl,
+    )
+
+    workspace = CompressorWorkspace(32, 2, 1024, "cuda", stage)
+    raw = torch.randn(128, 1024, device="cuda")
+    tails = torch.zeros(2, 128, 1024, device="cuda")
+    tails[1, :127].copy_(raw[:127])
+    batch = SimpleNamespace(
+        num_scheduled_tokens=np.array([1], dtype=np.int32),
+        num_computed_tokens_np=np.array([128], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
+        idx_mapping=torch.tensor([1], dtype=torch.int64, device="cuda"),
+        positions=torch.tensor([127], dtype=torch.int64, device="cuda"),
+        seq_lens=torch.tensor([128], dtype=torch.int32, device="cuda"),
+        is_padding=torch.zeros(1, dtype=torch.bool, device="cuda"),
+    )
+    metadata = workspace.build_metadata(batch, 1, 1)
+    observed = torch.zeros(1, 2, 584, dtype=torch.uint8, device="cuda")
+    expected = torch.zeros_like(observed)
+    norm = torch.ones(512, dtype=torch.bfloat16, device="cuda")
+    cos_sin = torch.ones(1024, 64, device="cuda")
+    cache_metadata = SimpleNamespace(
+        slot_mapping=torch.zeros(1, dtype=torch.int64, device="cuda")
+    )
+    compressor = cast(Any, DeepseekCompressor.__new__(DeepseekCompressor))
+    torch.nn.Module.__init__(compressor)
+    compressor.head_dim, compressor.coff, compressor.compress_ratio = 512, 1, 128
+    compressor.rope_head_dim, compressor.rms_norm_eps = 64, 1e-6
+    compressor.compact_workspace, compressor.eager_scratch_pool = workspace, None
+    compressor.overlap = compressor.use_fp4_cache = False
+    compressor.ape = torch.nn.Parameter(torch.zeros(128, 512, device="cuda"))
+    compressor.norm = SimpleNamespace(weight=norm)
+    compressor.state_cache = SimpleNamespace(kv_cache=tails, prefix="state")
+    compressor.k_cache_prefix = "cache"
+    compressor._static_forward_context = {"cache": SimpleNamespace(kv_cache=observed)}
+    compressor._quant_block, compressor._token_stride, compressor._scale_dim = (
+        64,
+        576,
+        8,
+    )
+    data = raw[-1:].clone()
+    if stage == 2:
+        data = workspace.projection(1, 512, 1).copy_(data)
+    context = SimpleNamespace(
+        attn_metadata={METADATA_KEY: metadata, "cache": cache_metadata},
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+    )
+    with patch(
+        "vllm.models.deepseek_v4.compressor.get_forward_context", return_value=context
+    ):
+        compressor(data, batch.positions, SimpleNamespace(cos_sin_cache=cos_sin))
+    compress_norm_rope_store_cutedsl(
+        state_cache=raw.view(16, 8, 1024),
+        num_actual=1,
+        token_to_req_indices=metadata.token_to_req_indices,
+        positions=batch.positions,
+        slot_mapping=metadata.slot_mapping,
+        block_table=torch.arange(16, dtype=torch.int32, device="cuda").view(1, 16),
+        block_size=8,
+        state_width=512,
+        cos_sin_cache=cos_sin,
+        kv_cache=expected,
+        k_cache_metadata=cache_metadata,
+        pdl_kwargs={"launch_pdl": False},
+        head_dim=512,
+        rope_head_dim=64,
+        compress_ratio=128,
+        overlap=False,
+        use_fp4_cache=False,
+        rms_norm_weight=norm,
+        rms_norm_eps=1e-6,
+        quant_block=64,
+        token_stride=576,
+        scale_dim=8,
+    )
+    torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+    assert observed.count_nonzero().item() > 0
 
 
 @pytest.mark.parametrize(("head_dim", "coff"), [(128, 2), (512, 2), (512, 1)])
