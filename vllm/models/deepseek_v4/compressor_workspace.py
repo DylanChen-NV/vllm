@@ -17,6 +17,8 @@ def compressor_memory_stage(vllm_config: Any) -> int:
     if stage not in (0, 1, 2):
         raise ValueError("VLLM_DS4_COMPRESSOR_MEMORY_STAGE must be 0, 1, or 2")
     if stage:
+        if not vllm_config.use_v2_model_runner:
+            raise ValueError("Compact compressor state requires Model Runner V2")
         parallel = vllm_config.parallel_config
         if (
             parallel.pipeline_parallel_size != 1
