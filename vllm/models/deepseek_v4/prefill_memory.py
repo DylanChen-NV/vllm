@@ -26,13 +26,14 @@ def prefill_memory_enabled(vllm_config: Any, memory_stage: int) -> bool:
         or parallel.tensor_parallel_size != 8
         or parallel.decode_context_parallel_size != 8
         or parallel.dcp_comm_backend != "ag_rs"
+        or parallel.cp_kv_cache_interleave_size != 1
         or config.num_attention_heads != 64
         or config.head_dim != 512
         or vllm_config.cache_config.cache_dtype not in ("fp8", "fp8_ds_mla")
     ):
         raise ValueError(
             "Prefill memory optimization requires CUDA, compact compressor stage 2, "
-            "batch invariance, DCP communication fusion, TP8/DCP8 ag_rs, "
+            "batch invariance, DCP communication fusion, TP8/DCP8 ag_rs interleave1, "
             "64 heads of dimension 512, and FP8 MLA cache"
         )
     return True

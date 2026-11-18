@@ -27,6 +27,7 @@ from vllm.models.deepseek_v4.sparse_mla import (
     DeepseekV4FlashMLABackend,
     DeepseekV4FlashMLAMetadata,
 )
+from vllm.triton_utils import triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.attention.ops.dcp_comm_fused import (
@@ -167,9 +168,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 )
                 lses = tokens * heads * (self.dcp_world_size + 2)
                 if local_buffers:
-                    # Match actual allocation sizes. A single synthetic 17GiB
-                    # block can OOM on fragmented heaps where the real two
-                    # 8GiB buffers and local RS shard fit independently.
+                    # Match the separate global-tile, local-RS and LSE
+                    # allocations instead of requesting one synthetic block.
                     dcp_profile_scratch = [
                         torch.empty(
                             (tokens, heads, head_dim), dtype=q.dtype, device=q.device
@@ -200,6 +200,20 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 // self.compress_ratio
             )
             M = N + self._flashmla_window_size + self.max_num_batched_tokens
+            workspace_requests = self.PREFILL_CHUNK_SIZE
+            if local_buffers:
+                # DCP prefill gathers KV for one request at a time. For unit
+                # interleaving, any contiguous span contributes at most
+                # ceil(span/world) slots to a rank. Keep two boundary slots.
+                M = (
+                    triton.cdiv(N, self.dcp_world_size)
+                    + triton.cdiv(
+                        self._flashmla_window_size - 1 + self.max_num_batched_tokens,
+                        self.dcp_world_size,
+                    )
+                    + 2
+                )
+                workspace_requests = 1
             if swa_only:
                 top_k = 0
             else:
@@ -207,7 +221,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 top_k = self.topk_indices_buffer.shape[-1]
             combined_topk = round_up(top_k + self._flashmla_window_size, 128)
             warmup_specs: list[tuple[tuple[int, ...], torch.dtype]] = [
-                ((self.PREFILL_CHUNK_SIZE, M, q.shape[-1]), torch.bfloat16),
+                ((workspace_requests, M, q.shape[-1]), torch.bfloat16),
                 ((self.max_num_batched_tokens, combined_topk), torch.int32),
                 ((self.max_num_batched_tokens,), torch.int32),
             ]
@@ -243,7 +257,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             swa_metadata.num_prefills,
             allow_prefill=local_buffers,
         )
-        if local_buffers and not fused_combine:
+        if local_buffers and swa_metadata.num_prefills and not fused_combine:
             raise RuntimeError("Compact DCP buffers require native fused AG/RS merging")
         if local_buffers and swa_metadata.num_prefills:
             # Keep projected local Q and final local O for the batch, while
