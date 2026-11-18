@@ -141,6 +141,23 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # Warmup dummy run: no real metadata. Reserve the same bf16
             # gather workspace _forward_prefill would; the dequantize / topk
             # / sparse_fwd kernels are skipped this step.
+            dcp_profile_scratch = None
+            if (
+                self.dcp_world_size > 1
+                and self.dcp_manager is not None
+                and not self.dcp_manager.use_a2a
+            ):
+                # skip_attn profiling omits Q gather and the output/RS buffers.
+                # Keep their peak live bytes through the workspace reservation.
+                tokens, _, head_dim = q.shape
+                heads = max(self.n_local_heads * self.dcp_world_size, self.padded_heads)
+                values = tokens * head_dim * (3 * heads + self.n_local_heads)
+                lses = tokens * heads * (self.dcp_world_size + 2)
+                dcp_profile_scratch = torch.empty(
+                    values * q.element_size() + lses * torch.float32.itemsize,
+                    dtype=torch.uint8,
+                    device=q.device,
+                )
             swa_only = self.compress_ratio <= 1
             N = (
                 0
@@ -168,6 +185,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 *warmup_specs,
             )
             output.zero_()
+            del dcp_profile_scratch
             return
 
         assert isinstance(attn_metadata, dict)
