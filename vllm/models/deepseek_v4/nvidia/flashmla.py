@@ -24,6 +24,7 @@ from vllm.models.deepseek_v4.nvidia.ops.o_proj import (
     deep_gemm_fp8_o_proj,
 )
 from vllm.models.deepseek_v4.sparse_mla import (
+    _C128A_TOPK_ALIGNMENT,
     DeepseekV4FlashMLABackend,
     DeepseekV4FlashMLAMetadata,
 )
@@ -216,6 +217,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 workspace_requests = 1
             if swa_only:
                 top_k = 0
+            elif local_buffers and self.compress_ratio == 128:
+                # Match the BI C128 metadata builder's capacity width rather
+                # than C4's index_topk (512). At128K this width is1152.
+                top_k = round_up(
+                    triton.cdiv(self.max_model_len, self.compress_ratio),
+                    _C128A_TOPK_ALIGNMENT,
+                )
             else:
                 assert self.topk_indices_buffer is not None
                 top_k = self.topk_indices_buffer.shape[-1]
@@ -225,7 +233,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 ((self.max_num_batched_tokens, combined_topk), torch.int32),
                 ((self.max_num_batched_tokens,), torch.int32),
             ]
-            if not swa_only and self.compress_ratio == 128:
+            if not swa_only and self.compress_ratio == 128 and not local_buffers:
                 # Reserve the same C128 decode buffer used by the real path so
                 # workspace locking cannot be tripped by the first replay.
                 warmup_specs.append(((self.max_num_batched_tokens, top_k), torch.int32))

@@ -4,6 +4,47 @@ import pytest
 import torch
 
 
+def test_dcp_profile_workspace_covers_long_context_c128(monkeypatch):
+    """128K C128 metadata needs1152 slots even when C4 index_topk is512."""
+    from types import SimpleNamespace
+
+    import vllm.models.deepseek_v4.nvidia.flashmla as fm
+
+    attention = fm.DeepseekV4FlashMLAAttention.__new__(fm.DeepseekV4FlashMLAAttention)
+    torch.nn.Module.__init__(attention)
+    attention.eager_scratch_pool = SimpleNamespace(prefill_memory_opt=True)
+    attention.dcp_world_size = 8
+    attention.dcp_manager = SimpleNamespace(use_a2a=False)
+    attention.n_local_heads = 8
+    attention.padded_heads = 64
+    attention.compress_ratio = 128
+    attention.max_model_len = 132096
+    attention.max_num_batched_tokens = 131072
+    attention._flashmla_window_size = 128
+    attention.topk_indices_buffer = torch.empty((1, 512), dtype=torch.int32)
+    specs: list[tuple[tuple[int, ...], torch.dtype]] = []
+
+    def reserve(*requested):
+        specs.extend(requested)
+        return []
+
+    monkeypatch.setattr(
+        fm, "get_forward_context", lambda: SimpleNamespace(attn_metadata=None)
+    )
+    monkeypatch.setattr(
+        fm,
+        "current_workspace_manager",
+        lambda: SimpleNamespace(get_simultaneous=reserve),
+    )
+    q = torch.zeros((1, 8, 512), dtype=torch.bfloat16)
+    output = torch.empty_like(q)
+    attention.forward_mqa(q, q, torch.zeros(1, dtype=torch.int64), output)
+    assert specs[1] == ((131072, 1280), torch.int32)
+    assert (
+        len(specs) == 3
+    )  # paged DCP decode uses its metadata, not an extra sparse-decode buffer
+
+
 @pytest.mark.parametrize("tokens", [8193, 131072])
 def test_dcp_prefill_query_tiles_match_full_sparse_attention(tokens):
     """Bounded Q tiles must preserve both native output and FP32 LSE exactly."""
