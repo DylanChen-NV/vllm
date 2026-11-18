@@ -104,6 +104,35 @@ def _attention_from_indices(
     return out, lse
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_dcp_candidate_query_tiles_preserve_global_topk(monkeypatch):
+    """Tile boundaries and nonzero row starts must preserve selected IDs."""
+    torch.manual_seed(29)
+    rows, world, topk = 8193, 2, 512
+    logits = [torch.randn(rows, 520, device="cuda") for _ in range(world)]
+    starts = [
+        torch.arange(rows, device="cuda", dtype=torch.int32) % 8 for _ in range(world)
+    ]
+    indices = [
+        torch.arange(topk, device="cuda", dtype=torch.int32).expand(rows, -1).clone()
+        for _ in range(world)
+    ]
+    for value in indices:
+        value[::17, 256:] = -1
+    for value in logits:
+        value[::19] = 0
+    monkeypatch.setenv("VLLM_DS4_PREFILL_MEMORY_OPT", "0")
+    reference = _merge_local_topks_global_with_fake_dcp(
+        logits, indices, topk, world, 1, starts
+    )
+    monkeypatch.setenv("VLLM_DS4_PREFILL_MEMORY_OPT", "1")
+    actual = _merge_local_topks_global_with_fake_dcp(
+        logits, indices, topk, world, 1, starts
+    )
+    for left, right in zip(reference, actual):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+
+
 def _dcp_lse_merge(
     local_outs: list[torch.Tensor],
     local_lses: list[torch.Tensor],
@@ -124,10 +153,15 @@ class _FakeDCPGroup:
 
     def __init__(self, gathered_packed: torch.Tensor) -> None:
         self.gathered_packed = gathered_packed
+        self.next_row = 0
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         assert dim == 1
-        return self.gathered_packed.clone()
+        begin = self.next_row
+        end = begin + input_.shape[0]
+        assert end <= self.gathered_packed.shape[0]
+        self.next_row = end % self.gathered_packed.shape[0]
+        return self.gathered_packed[begin:end].clone()
 
 
 def _run_decode_topk(

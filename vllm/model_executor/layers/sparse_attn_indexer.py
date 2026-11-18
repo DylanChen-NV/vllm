@@ -139,6 +139,26 @@ def _merge_dcp_topk_global(
     if dcp_world_size <= 1:
         return
 
+    # Each query selects candidates independently. Bound the rank-major AG
+    # and its query-major layout copy without changing any score/id or the
+    # stable per-row selection and final canonical ordering.
+    if (
+        os.environ.get("VLLM_DS4_PREFILL_MEMORY_OPT", "0") == "1"
+        and topk_indices.shape[0] > 8192
+    ):
+        for begin in range(0, topk_indices.shape[0], 8192):
+            end = min(begin + 8192, topk_indices.shape[0])
+            _merge_dcp_topk_global(
+                logits[begin:end],
+                topk_indices[begin:end],
+                topk_tokens,
+                dcp_rank,
+                dcp_world_size,
+                cp_interleave,
+                row_starts=None if row_starts is None else row_starts[begin:end],
+            )
+        return
+
     # CuteDSL-only path (no PyTorch fallback): Triton-pack each rank's
     # (score, global_id) candidates on-device, all-gather, then the CuteDSL
     # stable-topk selector.
@@ -397,8 +417,22 @@ def sparse_attn_indexer(
         _ = torch.empty(
             max_logits_elems, dtype=torch.uint8, device=hidden_states.device
         )
+        dcp_merge_profile = None
+        if (
+            dcp_world_size > 1
+            and os.environ.get("VLLM_DS4_PREFILL_MEMORY_OPT", "0") == "1"
+        ):
+            # Packed (score,id) plus rank-major and query-major AG buffers
+            # coexist with logits. The selector uses shared-memory scratch;
+            # its permutation buffer is smaller than the AG layout peak.
+            rows = min(hidden_states.shape[0], 8192)
+            dcp_merge_profile = torch.empty(
+                rows * topk_tokens * 2 * 4 * (2 * dcp_world_size + 1),
+                dtype=torch.uint8,
+                device=hidden_states.device,
+            )
 
-        return sparse_attn_indexer_fake(
+        result = sparse_attn_indexer_fake(
             hidden_states,
             k_cache_prefix,
             kv_cache,
@@ -418,6 +452,8 @@ def sparse_attn_indexer(
             dense_mha_metadata_layer_name,
             use_fp4_cache,
         )
+        del dcp_merge_profile
+        return result
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
     assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
     slot_mapping = attn_metadata_narrowed.slot_mapping
