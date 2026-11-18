@@ -587,6 +587,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             # Profile run: kernel doesn't fire; produce a padded tensor so
             # downstream FlashMLA gets the right shape.
             if self.n_local_heads < self.padded_heads:
+                if self.eager_scratch_pool is not None:
+                    q_out = self.eager_scratch_pool.q_out(q.shape[0])
+                    q_out[:, : self.n_local_heads].copy_(q)
+                    q_out[:, self.n_local_heads :].zero_()
+                    return q_out
                 return F.pad(
                     q,
                     (0, 0, 0, self.padded_heads - self.n_local_heads),

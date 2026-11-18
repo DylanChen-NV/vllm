@@ -107,6 +107,9 @@ class CompressorMetadata:
     token_to_req_indices: torch.Tensor | None = None  # [num_tokens]
     num_decode_tokens: int | None = None
     c128_boundary: bool | None = None
+    request_indices: torch.Tensor | None = None
+    query_start_loc: torch.Tensor | None = None
+    seq_lens: torch.Tensor | None = None
 
 
 class CompressorMetadataBuilder(AttentionMetadataBuilder):
@@ -159,12 +162,14 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
         dtype: torch.dtype,
         compress_ratio: int,
         prefix: str,
+        compact_workspace: Any = None,
     ):
         super().__init__()
         self.state_dim = state_dim
         self.dtype = dtype
         self.prefix = prefix
         self.kv_cache = torch.tensor([])
+        self.compact_workspace = compact_workspace
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -174,6 +179,12 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
         assert compress_ratio in [4, 128]
         coff = 1 + (compress_ratio == 4)
         self.sliding_window = coff * compress_ratio
+        if compact_workspace is not None:
+            self.kv_cache = torch.empty(
+                (compact_workspace.max_requests, self.sliding_window, state_dim),
+                dtype=dtype,
+                device=compact_workspace.device,
+            )
         # Block size is constrained by tensor sharing between compressor states
         # and KV blocks. Since compressor states share the same physical tensor
         # as KV blocks, they must use the same page size.
@@ -188,7 +199,9 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
         else:
             raise ValueError(f"Invalid compress ratio: {compress_ratio}")
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+        if self.compact_workspace is not None:
+            return None
         # fp8_ds_mla is the UE8M0 paged layout and needs 576B alignment. Plain
         # full-cache rows share state pages with contiguous KV pages, so padding
         # would break page matching.
@@ -242,6 +255,9 @@ class DeepseekCompressor(nn.Module):
         self.k_cache_prefix = k_cache_prefix
         self.use_fp4_cache = use_fp4_cache
         self.eager_scratch_pool = eager_scratch_pool
+        self.compact_workspace = getattr(
+            eager_scratch_pool, "compressor_workspace", None
+        )
 
         config = vllm_config.model_config.hf_config
         self.rope_head_dim = config.qk_rope_head_dim
@@ -299,6 +315,7 @@ class DeepseekCompressor(nn.Module):
             dtype=state_dtype,
             compress_ratio=compress_ratio,
             prefix=f"{prefix}.state_cache",
+            compact_workspace=self.compact_workspace,
         )
 
         # Save reference to static_forward_context for forward-time KV cache lookup.
@@ -348,9 +365,14 @@ class DeepseekCompressor(nn.Module):
         if not isinstance(attn_metadata, dict):
             return
 
-        state_metadata = cast(
-            CompressorMetadata, attn_metadata[self.state_cache.prefix]
-        )
+        if self.compact_workspace is not None:
+            from .compressor_workspace import METADATA_KEY
+
+            state_metadata = cast(CompressorMetadata, attn_metadata[METADATA_KEY])
+        else:
+            state_metadata = cast(
+                CompressorMetadata, attn_metadata[self.state_cache.prefix]
+            )
         token_to_req_indices = state_metadata.token_to_req_indices
         slot_mapping = state_metadata.slot_mapping
         num_actual = slot_mapping.shape[0]
@@ -359,6 +381,10 @@ class DeepseekCompressor(nn.Module):
 
         # [num_blocks, block_size, kv_dim+score_dim], where kv_dim == score_dim
         state_cache = self.state_cache.kv_cache
+        if self.compact_workspace is not None:
+            tail = state_cache
+            state_cache = self.compact_workspace.state(self.head_dim, self.coff)
+            self.compact_workspace.restore(tail, state_metadata, state_cache)
         # kv_state stored in first half, score_state stored in second half
         state_width = state_cache.shape[-1] // 2
         pdl_kwargs = (
@@ -385,6 +411,8 @@ class DeepseekCompressor(nn.Module):
             compress_ratio=self.compress_ratio,
             pdl_kwargs=pdl_kwargs,
         )
+        if self.compact_workspace is not None:
+            self.compact_workspace.commit(tail, state_metadata, state_cache)
 
         # full graph cannot branch on per-step CPU metadata after capture
         if (

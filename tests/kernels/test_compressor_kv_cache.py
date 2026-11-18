@@ -15,6 +15,7 @@ These tests cover:
 import math
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -33,6 +34,104 @@ from vllm.models.deepseek_v4.compressor import _get_c128_boundary
 from vllm.platforms import current_platform
 
 from .test_fused_indexer_q_rope_quant import quantize_to_mxfp4
+
+
+@pytest.mark.parametrize(("head_dim", "ratio"), [(128, 4), (512, 4), (512, 128)])
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA compact workspace")
+def test_compact_compressor_tail_survives_batch_reordering(head_dim, ratio):
+    """Persistent tails follow request slots when the next chunk reorders requests."""
+    from vllm.models.deepseek_v4.common.ops.save_partial_states import (
+        save_partial_states,
+    )
+    from vllm.models.deepseek_v4.compressor_workspace import CompressorWorkspace
+
+    coff = 2 if ratio == 4 else 1
+    window, width = coff * ratio, 2 * coff * head_dim
+    workspace = CompressorWorkspace(512, 3, 1024, "cuda", 1)
+    state = workspace.state(head_dim, coff)
+    tails = torch.full((3, window, width), float("nan"), device="cuda")
+    starts = {0: 0, 2: 0}
+    expected: dict[tuple[int, int], torch.Tensor] = {}
+    for order, lengths in [([2, 0], [ratio - 1, 3]), ([0, 2], [5, 2])]:
+        query_starts = np.concatenate(([0], np.cumsum(lengths))).astype(np.int32)
+        positions = torch.cat(
+            [
+                torch.arange(starts[slot], starts[slot] + n, device="cuda")
+                for slot, n in zip(order, lengths)
+            ]
+        ).to(torch.int64)
+        batch = SimpleNamespace(
+            num_scheduled_tokens=np.array(lengths, dtype=np.int32),
+            num_computed_tokens_np=np.array([starts[slot] for slot in order]),
+            query_start_loc=torch.tensor(query_starts, device="cuda"),
+            idx_mapping=torch.tensor(order, device="cuda"),
+            positions=positions,
+            is_padding=torch.zeros(len(positions), dtype=torch.bool, device="cuda"),
+            seq_lens=torch.tensor(
+                [starts[slot] + n for slot, n in zip(order, lengths)],
+                dtype=torch.int32,
+                device="cuda",
+            ),
+            num_tokens=len(positions),
+        )
+        metadata = workspace.build_metadata(batch, len(positions), 2)
+        workspace.restore(tails, metadata, state)
+        for request_index, slot in enumerate(order):
+            for p in range(max(0, starts[slot] - window), starts[slot]):
+                physical = metadata.block_table[request_index, p]
+                torch.testing.assert_close(
+                    state[physical, 0], expected[slot, p], rtol=0, atol=0
+                )
+        raw = torch.randn(len(positions), width, device="cuda")
+        kv, score = raw.split(width // 2, dim=-1)
+        ape = torch.zeros(ratio, width // 2, device="cuda")
+        save_partial_states(
+            kv,
+            score,
+            ape,
+            positions,
+            state,
+            metadata.slot_mapping,
+            1,
+            width // 2,
+            ratio,
+        )
+        workspace.commit(tails, metadata, state)
+        for request_index, (slot, n) in enumerate(zip(order, lengths)):
+            for j in range(n):
+                expected[slot, starts[slot] + j] = raw[query_starts[request_index] + j]
+            starts[slot] += n
+            p = torch.arange(max(0, starts[slot] - window), starts[slot], device="cuda")
+            reference = torch.stack([expected[slot, int(i)] for i in p.cpu()])
+            torch.testing.assert_close(
+                tails[slot, p % window], reference, rtol=0, atol=0
+            )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA compact workspace")
+def test_compact_compressor_padding_does_not_touch_request_tail():
+    """Graph-capture dummy batches have query lengths but no valid token positions."""
+    from vllm.models.deepseek_v4.compressor_workspace import CompressorWorkspace
+
+    workspace = CompressorWorkspace(32, 16, 1024, "cuda", 1)
+    state = workspace.state(512, 2)
+    tails = torch.full((16, 8, 2048), 17.0, device="cuda")
+    batch = SimpleNamespace(
+        num_scheduled_tokens=np.full(16, 2, dtype=np.int32),
+        num_computed_tokens_np=np.zeros(16, dtype=np.int32),
+        query_start_loc=torch.arange(0, 33, 2, dtype=torch.int32, device="cuda"),
+        idx_mapping=torch.arange(16, device="cuda"),
+        positions=torch.zeros(32, dtype=torch.int64, device="cuda"),
+        seq_lens=torch.full((16,), 2, dtype=torch.int32, device="cuda"),
+        is_padding=torch.ones(32, dtype=torch.bool, device="cuda"),
+        num_tokens=32,
+    )
+    metadata = workspace.build_metadata(batch, 32, 16)
+    workspace.restore(tails, metadata, state)
+    workspace.commit(tails, metadata, state)
+    torch.testing.assert_close(tails, torch.full_like(tails, 17.0), rtol=0, atol=0)
+    assert bool((metadata.slot_mapping == -1).all())
+    assert metadata.request_indices.data_ptr() == workspace.request_indices.data_ptr()
 
 
 def test_compute_global_topk_reuses_output_buffers():

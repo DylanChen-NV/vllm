@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from math import prod
+from typing import TYPE_CHECKING
 
 import torch
 
 from vllm.models.deepseek_v4.common.ops.fused_indexer_q import MXFP4_BLOCK_SIZE
 from vllm.utils.math_utils import round_up
+
+if TYPE_CHECKING:
+    from vllm.models.deepseek_v4.compressor_workspace import CompressorWorkspace
 
 
 class DeepseekV4EagerScratchPool:
@@ -25,6 +29,7 @@ class DeepseekV4EagerScratchPool:
         device: torch.device | str,
     ) -> None:
         self.max_num_tokens = max_num_tokens
+        self.compressor_workspace: CompressorWorkspace | None = None
         self.index_topk = index_topk
         self._q = torch.empty(
             (max_num_tokens, padded_q_heads, q_head_dim),

@@ -31,6 +31,15 @@ class DefaultModelState(ModelState):
         device: torch.device,
     ):
         super().__init__(vllm_config, model, encoder_cache, device)
+        forward_layers = vllm_config.compilation_config.static_forward_context.values()
+        self.compressor_workspace = next(
+            (
+                getattr(layer, "compact_workspace", None)
+                for layer in forward_layers
+                if getattr(layer, "compact_workspace", None) is not None
+            ),
+            None,
+        )
 
         self.rope_state = get_rope_state(
             self.model_config,
@@ -182,4 +191,10 @@ class DefaultModelState(ModelState):
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
         )
+        if self.compressor_workspace is not None:
+            from vllm.models.deepseek_v4.compressor_workspace import METADATA_KEY
+
+            attn_metadata[METADATA_KEY] = self.compressor_workspace.build_metadata(
+                input_batch, num_tokens, num_reqs
+            )
         return attn_metadata

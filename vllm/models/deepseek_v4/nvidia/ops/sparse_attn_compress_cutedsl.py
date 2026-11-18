@@ -946,10 +946,12 @@ class SparseAttnCompressC128Block8Kernel:
         self,
         head_size: int,
         state_width: int,
+        state_block_size: int = 8,
     ):
         self.head_dim = head_size
         self.num_splits = head_size // self.head_tile
         self.state_width = state_width
+        self.state_block_size = state_block_size
 
     @cute.jit
     def __call__(
@@ -1079,7 +1081,9 @@ class SparseAttnCompressC128Block8Kernel:
                 local_product[e] = Float32(0.0)
 
             first_block_index = start // Int64(self.state_block_size)
-            warp_block_index = first_block_index + (warp_id * 2).to(Int64)
+            warp_block_index = first_block_index + (
+                warp_id * (self.rows_per_warp // self.state_block_size)
+            ).to(Int64)
             block0_i32 = Int32(0)
             block1_i32 = Int32(0)
             if lane_id == 0:
@@ -1100,7 +1104,16 @@ class SparseAttnCompressC128Block8Kernel:
             for i in cutlass.range_constexpr(self.rows_per_warp):
                 block_number_i32 = block0_i32
                 block_offset = Int64(i)
-                if const_expr(i >= self.state_block_size):
+                if const_expr(self.state_block_size == 1):
+                    if lane_id == 0:
+                        block_number_i32 = block_table[
+                            req_idx, warp_block_index + Int64(i)
+                        ]
+                    block_number_i32 = cute.arch.shuffle_sync(
+                        block_number_i32, offset=0
+                    )
+                    block_offset = Int64(0)
+                elif const_expr(i >= self.state_block_size):
                     block_number_i32 = block1_i32
                     block_offset = Int64(i - self.state_block_size)
                 row_tensor = state_cache[block_number_i32.to(Int64), block_offset, None]
@@ -1188,6 +1201,7 @@ class SparseAttnCompressC128Block8Kernel:
     def compile(
         head_size: int = 512,
         state_width: int = 512,
+        state_block_size: int = 8,
     ):
         if head_size % SparseAttnCompressC128Block8Kernel.head_tile != 0:
             raise ValueError("head_size must be divisible by the 64-wide head tile.")
@@ -1227,6 +1241,7 @@ class SparseAttnCompressC128Block8Kernel:
         kernel = SparseAttnCompressC128Block8Kernel(
             head_size,
             state_width,
+            state_block_size,
         )
         stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile(
@@ -1818,16 +1833,17 @@ def compile_split_sparse_attn_cutedsl(
         and state_width == head_size
         and compress_ratio == 128
         and not overlap
-        and block_size == 8
+        and block_size in (1, 8)
     ):
         raise ValueError(
             "CuTe DSL split sparse-attn wrapper only supports the real "
             "DeepSeek V4 C128 layout: head_size=512, state_width=512, "
-            "compress_ratio=128, overlap=False, block_size=8."
+            "compress_ratio=128, overlap=False, block_size=8 (paged) or 1 (workspace)."
         )
     compress = SparseAttnCompressC128Block8Kernel.compile(
         head_size=head_size,
         state_width=state_width,
+        state_block_size=block_size,
     )
     norm_weight_dtype = _TORCH_TO_CUTE[rms_norm_weight_dtype]
     if store_full_kv:

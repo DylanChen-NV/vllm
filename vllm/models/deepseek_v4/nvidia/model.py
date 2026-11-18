@@ -1101,6 +1101,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             config.num_attention_heads // get_tensor_model_parallel_world_size()
         )
         self.eager_scratch_pool: DeepseekV4EagerScratchPool | None = None
+        from vllm.models.deepseek_v4.compressor_workspace import (
+            CompressorWorkspace,
+            compressor_memory_stage,
+        )
+
+        memory_stage = compressor_memory_stage(vllm_config)
         if not vllm_config.parallel_config.use_ubatching:
             # TODO: support dbo if needed
             # this requires the buffer to have ubatch dim
@@ -1113,6 +1119,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 config.index_topk,
                 current_platform.device_type,
             )
+            if memory_stage:
+                self.eager_scratch_pool.compressor_workspace = CompressorWorkspace(
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    vllm_config.scheduler_config.max_num_seqs,
+                    vllm_config.model_config.max_model_len,
+                    current_platform.device_type,
+                    memory_stage,
+                )
 
         # Reserved topk indices buffer for all Indexer layers to reuse.
         self.topk_indices_buffer = torch.empty(
@@ -1393,9 +1407,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     param = params_dict[name]
                     narrow_weight = loaded_weight[head_rank_start:head_rank_end]
                     n = narrow_weight.shape[0]
-                    padded_weight = loaded_weight.new_full(
-                        param.shape, -float("inf")
-                    )
+                    padded_weight = loaded_weight.new_full(param.shape, -float("inf"))
                     padded_weight[:n].copy_(narrow_weight)
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader
@@ -1471,10 +1483,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
             if broadcast.is_meta:
                 return
-            if (
-                layer.hc_attn_fn_broadcast is None
-                or layer.hc_attn_fn_broadcast.is_meta
-            ):
+            if layer.hc_attn_fn_broadcast is None or layer.hc_attn_fn_broadcast.is_meta:
                 layer.hc_attn_fn_broadcast = broadcast
             else:
                 layer.hc_attn_fn_broadcast.copy_(broadcast)
