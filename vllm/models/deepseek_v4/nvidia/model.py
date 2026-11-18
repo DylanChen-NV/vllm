@@ -1603,6 +1603,27 @@ class DeepseekV4ForCausalLM(
 
         self.set_moe_parameters()
 
+    def prepare_attention_metadata(
+        self, config: VllmConfig, device: torch.device
+    ) -> None:
+        from vllm.models.deepseek_v4.prefill_memory import prepare_attention_metadata
+
+        prepare_attention_metadata(
+            config, device, getattr(self.model, "eager_scratch_pool", None)
+        )
+
+    def initialize_attention_metadata(
+        self, cache_config: typing.Any, config: VllmConfig, device: torch.device
+    ) -> typing.Any:
+        from vllm.models.deepseek_v4.prefill_memory import initialize_attention_metadata
+
+        return initialize_attention_metadata(
+            cache_config,
+            config,
+            device,
+            getattr(self.model, "eager_scratch_pool", None),
+        )
+
     def set_moe_parameters(self) -> None:
         self.num_expert_groups = getattr(self.config, "n_group", 1)
         self.num_moe_layers = self.config.num_hidden_layers

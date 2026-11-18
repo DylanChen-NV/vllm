@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from math import prod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -33,6 +33,7 @@ class DeepseekV4EagerScratchPool:
         self.compressor_workspace: CompressorWorkspace | None = None
         self.index_topk = index_topk
         self.prefill_memory_opt = local_q_heads is not None
+        self.profiled_metadata: Any = None
         self._q = torch.empty(
             (max_num_tokens, local_q_heads or padded_q_heads, q_head_dim),
             dtype=torch.bfloat16,

@@ -3,6 +3,7 @@
 """Opt-in local-head buffers and packed DCP prefill merging."""
 
 import os
+from copy import deepcopy
 from typing import Any
 
 from vllm import envs
@@ -37,3 +38,38 @@ def prefill_memory_enabled(vllm_config: Any, memory_stage: int) -> bool:
             "64 heads of dimension 512, and FP8 MLA cache"
         )
     return True
+
+
+def prepare_attention_metadata(config: Any, device: Any, pool: Any) -> None:
+    if (
+        pool is None
+        or not pool.prefill_memory_opt
+        or pool.profiled_metadata is not None
+    ):
+        return
+    from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.attn_utils import get_kv_cache_spec, init_attn_backend
+
+    groups = get_kv_cache_groups(config, get_kv_cache_spec(config))
+    cache_config = KVCacheConfig(
+        num_blocks=0, kv_cache_tensors=[], kv_cache_groups=groups
+    )
+    metadata = init_attn_backend(cache_config, config, device)
+    # Keep the actual persistent tensors through profiling and reuse them
+    # after KV sizing. Their sizes do not depend on the physical block count.
+    pool.profiled_metadata = (deepcopy(cache_config.kv_cache_groups), metadata)
+
+
+def initialize_attention_metadata(
+    cache_config: Any, config: Any, device: Any, pool: Any
+) -> Any:
+    from vllm.v1.worker.gpu.attn_utils import init_attn_backend
+
+    prepared = None if pool is None else pool.profiled_metadata
+    if prepared is None:
+        return init_attn_backend(cache_config, config, device)
+    groups, metadata = prepared
+    if cache_config.kv_cache_groups != groups:
+        raise RuntimeError("KV groups changed after prefill metadata profiling")
+    return metadata

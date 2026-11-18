@@ -133,6 +133,7 @@ from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
+    AttentionGroup,
     KVBlockZeroer,
     copy_kv_cache_blocks_inplace,
     get_uniform_decode_token_count,
@@ -509,8 +510,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_num_blocks = get_block_table_width(max_num_blocks, spec.block_size)
             max_num_blocks_per_group.append(max_num_blocks)
 
-        self.attn_groups, attn_cg_support, self.kernel_block_sizes = init_attn_backend(
-            self.kv_cache_config, self.vllm_config, self.device
+        initialize_metadata = getattr(self.model, "initialize_attention_metadata", None)
+        if initialize_metadata is None:
+            initialize_metadata = init_attn_backend
+        self.attn_groups: list[list[AttentionGroup]]
+        self.kernel_block_sizes: list[int]
+        self.attn_groups, attn_cg_support, self.kernel_block_sizes = (
+            initialize_metadata(self.kv_cache_config, self.vllm_config, self.device)
         )
         attn_cg_support = attn_cg_support.narrow(
             *self.model_state.get_additional_cg_support()
@@ -766,6 +772,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.reset_encoder_cache()
             gc.collect()
             return
+
+        prepare_metadata = getattr(self.model, "prepare_attention_metadata", None)
+        if prepare_metadata is not None:
+            prepare_metadata(self.vllm_config, self.device)
 
         hidden_states, sample_hidden_states = self._dummy_run(
             self.max_num_tokens, skip_attn=True, is_profile=True

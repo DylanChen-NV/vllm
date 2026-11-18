@@ -1,17 +1,59 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
+import pytest
 import torch
 
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
+    KVCacheGroupSpec,
     KVCacheTensor,
     KVQuantMode,
     MambaSpec,
 )
 from vllm.v1.worker.gpu.attn_utils import _reshape_kv_cache
 from vllm.v1.worker.utils import AttentionGroup
+
+
+def test_prefill_profile_keeps_metadata_storage_without_second_allocation(monkeypatch):
+    from vllm.models.deepseek_v4.prefill_memory import (
+        initialize_attention_metadata,
+        prepare_attention_metadata,
+    )
+    from vllm.v1.core import kv_cache_utils
+    from vllm.v1.worker.gpu import attn_utils
+
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=2, dtype=torch.float32
+    )
+    groups = [KVCacheGroupSpec(layer_names=["layer"], kv_cache_spec=spec)]
+    monkeypatch.setattr(attn_utils, "get_kv_cache_spec", lambda config: {"layer": spec})
+    monkeypatch.setattr(kv_cache_utils, "get_kv_cache_groups", lambda config, _: groups)
+    allocations: list[int] = []
+
+    def build(cache_config, config, device):
+        tensor = torch.empty((32, 128), dtype=torch.int32, device=device)
+        allocations.append(tensor.data_ptr())
+        return ([[tensor]], None, [16])
+
+    monkeypatch.setattr(attn_utils, "init_attn_backend", build)
+    pool = SimpleNamespace(prefill_memory_opt=True, profiled_metadata=None)
+    config = SimpleNamespace()
+    prepare_attention_metadata(config, torch.device("cpu"), pool)
+    prepare_attention_metadata(config, torch.device("cpu"), pool)
+    actual = KVCacheConfig(num_blocks=128, kv_cache_tensors=[], kv_cache_groups=groups)
+    initialized = initialize_attention_metadata(
+        actual, config, torch.device("cpu"), pool
+    )
+    assert allocations == [initialized[0][0][0].data_ptr()]
+    assert initialized[0][0][0].numel() * 4 == 16384
+
+    different = KVCacheConfig(num_blocks=128, kv_cache_tensors=[], kv_cache_groups=[])
+    with pytest.raises(RuntimeError, match="KV groups changed"):
+        initialize_attention_metadata(different, config, torch.device("cpu"), pool)
 
 
 class FakeFlashAttentionBackend:
