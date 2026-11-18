@@ -17,6 +17,7 @@ def save_partial_states(
     state_width: int,
     compress_ratio: int,
     pdl_kwargs: dict | None = None,
+    in_place_kv: bool = False,
 ) -> None:
     """Write packed [kv, score+ape] partial states into the compressor cache.
 
@@ -41,6 +42,7 @@ def save_partial_states(
         TRITON_BLOCK_SIZE=triton.next_power_of_2(head_size),
         STATE_WIDTH=state_width,
         COMPRESS_RATIO=compress_ratio,
+        IN_PLACE_KV=in_place_kv,
         **(pdl_kwargs or {}),
     )
 
@@ -64,6 +66,7 @@ def _save_partial_states_kernel(
     # state_cache last dim packs [kv_state, score_state], each STATE_WIDTH wide.
     STATE_WIDTH: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
+    IN_PLACE_KV: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
     slot_id = tl.load(slot_mapping_ptr + token_idx)
@@ -86,8 +89,9 @@ def _save_partial_states_kernel(
     block = tl.arange(0, TRITON_BLOCK_SIZE)
     mask = block < HEAD_SIZE
 
-    kv = tl.load(kv_ptr + token_idx * kv_stride + block, mask=mask)
-    tl.store(base_ptr + block, kv, mask=mask)
+    if not IN_PLACE_KV:
+        kv = tl.load(kv_ptr + token_idx * kv_stride + block, mask=mask)
+        tl.store(base_ptr + block, kv, mask=mask)
 
     # Fused: score += ape[position % compress_ratio]
     position = tl.load(positions_ptr + token_idx)

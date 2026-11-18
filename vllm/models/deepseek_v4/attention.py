@@ -510,11 +510,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             compressor = self.compressor
 
             def compressor_kv_score() -> torch.Tensor:
-                return torch.mm(
-                    hidden_states,
-                    cast(torch.Tensor, compressor.fused_wkv_wgate.weight.T),
-                    out_dtype=torch.float32,
-                )
+                return compressor.project(hidden_states)
 
             aux_fns[0] = compressor_kv_score
 
@@ -527,11 +523,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 return weights
 
             def indexer_compressor_kv_score() -> torch.Tensor:
-                return torch.mm(
-                    hidden_states,
-                    cast(torch.Tensor, indexer.compressor.fused_wkv_wgate.weight.T),
-                    out_dtype=torch.float32,
-                )
+                return indexer.compressor.project(hidden_states)
 
             aux_fns[1] = indexer_weights_proj
             aux_fns[2] = indexer_compressor_kv_score

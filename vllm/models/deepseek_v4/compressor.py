@@ -345,6 +345,15 @@ class DeepseekCompressor(nn.Module):
                 f"Unsupported head_dim for fused quant+cache: {self.head_dim}"
             )
 
+    def project(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        weight = cast(torch.Tensor, self.fused_wkv_wgate.weight.T)
+        if self.compact_workspace is not None and self.compact_workspace.stage == 2:
+            output = self.compact_workspace.projection(
+                hidden_states.shape[0], self.head_dim, self.coff
+            )
+            return torch.mm(hidden_states, weight, out_dtype=torch.float32, out=output)
+        return torch.mm(hidden_states, weight, out_dtype=torch.float32)
+
     def forward(
         self,
         # [num_tokens, 2 * self.coff * self.head_dim]
@@ -410,6 +419,9 @@ class DeepseekCompressor(nn.Module):
             state_width=state_width,
             compress_ratio=self.compress_ratio,
             pdl_kwargs=pdl_kwargs,
+            in_place_kv=(
+                self.compact_workspace is not None and self.compact_workspace.stage == 2
+            ),
         )
         if self.compact_workspace is not None:
             self.compact_workspace.commit(tail, state_metadata, state_cache)

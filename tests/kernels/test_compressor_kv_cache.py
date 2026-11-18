@@ -14,6 +14,7 @@ These tests cover:
 
 import math
 from types import SimpleNamespace
+from typing import cast
 
 import numpy as np
 import pytest
@@ -36,9 +37,38 @@ from vllm.platforms import current_platform
 from .test_fused_indexer_q_rope_quant import quantize_to_mxfp4
 
 
+@pytest.mark.parametrize(("head_dim", "coff"), [(128, 2), (512, 2), (512, 1)])
+@pytest.mark.parametrize("num_tokens", [1, 16, 129])
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA FP32 mm output")
+def test_compact_compressor_projection_preserves_fp32_output(
+    head_dim, coff, num_tokens
+):
+    """Writing the GEMM directly into shared storage preserves every FP32 value."""
+    from vllm.models.deepseek_v4.compressor import DeepseekCompressor
+    from vllm.models.deepseek_v4.compressor_workspace import CompressorWorkspace
+
+    hidden = torch.randn(num_tokens, 4096, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(2 * coff * head_dim, 4096, dtype=torch.bfloat16, device="cuda")
+    workspace = CompressorWorkspace(256, 2, 512, "cuda", 2)
+    compressor = SimpleNamespace(
+        fused_wkv_wgate=SimpleNamespace(weight=weight),
+        compact_workspace=workspace,
+        head_dim=head_dim,
+        coff=coff,
+    )
+    expected = torch.mm(hidden, weight.T, out_dtype=torch.float32)
+    observed = DeepseekCompressor.project(cast(DeepseekCompressor, compressor), hidden)
+    assert (
+        observed.data_ptr()
+        == workspace.projection(num_tokens, head_dim, coff).data_ptr()
+    )
+    torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(("head_dim", "ratio"), [(128, 4), (512, 4), (512, 128)])
+@pytest.mark.parametrize("stage", [1, 2])
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA compact workspace")
-def test_compact_compressor_tail_survives_batch_reordering(head_dim, ratio):
+def test_compact_compressor_tail_survives_batch_reordering(head_dim, ratio, stage):
     """Persistent tails follow request slots when the next chunk reorders requests."""
     from vllm.models.deepseek_v4.common.ops.save_partial_states import (
         save_partial_states,
@@ -47,7 +77,7 @@ def test_compact_compressor_tail_survives_batch_reordering(head_dim, ratio):
 
     coff = 2 if ratio == 4 else 1
     window, width = coff * ratio, 2 * coff * head_dim
-    workspace = CompressorWorkspace(512, 3, 1024, "cuda", 1)
+    workspace = CompressorWorkspace(512, 3, 1024, "cuda", stage)
     state = workspace.state(head_dim, coff)
     tails = torch.full((3, window, width), float("nan"), device="cuda")
     starts = {0: 0, 2: 0}
@@ -83,6 +113,8 @@ def test_compact_compressor_tail_survives_batch_reordering(head_dim, ratio):
                     state[physical, 0], expected[slot, p], rtol=0, atol=0
                 )
         raw = torch.randn(len(positions), width, device="cuda")
+        if stage == 2:
+            raw = workspace.projection(len(positions), head_dim, coff).copy_(raw)
         kv, score = raw.split(width // 2, dim=-1)
         ape = torch.zeros(ratio, width // 2, device="cuda")
         save_partial_states(
@@ -95,11 +127,14 @@ def test_compact_compressor_tail_survives_batch_reordering(head_dim, ratio):
             1,
             width // 2,
             ratio,
+            in_place_kv=stage == 2,
         )
         workspace.commit(tails, metadata, state)
         for request_index, (slot, n) in enumerate(zip(order, lengths)):
             for j in range(n):
-                expected[slot, starts[slot] + j] = raw[query_starts[request_index] + j]
+                expected[slot, starts[slot] + j] = raw[
+                    query_starts[request_index] + j
+                ].clone()
             starts[slot] += n
             p = torch.arange(max(0, starts[slot] - window), starts[slot], device="cuda")
             reference = torch.stack([expected[slot, int(i)] for i in p.cpu()])
