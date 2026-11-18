@@ -7,8 +7,10 @@ complete V3 implementation; no earlier patch archive is required.
 ## Changes
 
 - Keep C4 attention KV, C4 indexer KV, C128 KV and SWA KV sharded with DCP.
-  Compressor intermediate states remain FP32, replicated, and bounded by their
-  sliding windows. Cache grouping, capacity, block tables and writers use the
+  Compressor intermediate states remain FP32 and replicated. Their recurrent
+  history uses sliding windows; the original paged implementation also reserves
+  space for in-flight chunk tokens across layers. Cache grouping, capacity,
+  block tables and writers use the
   same state layout, fixing the original C128 out-of-bounds access.
 - Fuse LSE weighting with the ReduceScatter input layout and fuse sink scaling
   with output storage. Preserve the existing BF16 rounding points.
@@ -16,6 +18,10 @@ complete V3 implementation; no earlier patch archive is required.
   sends only each destination owner's slice; BS16 retains NCCL LL.
 - Use an owner-parallel AllReduce in both TP8 and DCP8, retaining the original
   Tree BF16 addition order for every element.
+
+The optional compact compressor implementation is described in
+[Compressor memory](dcp_compressor_memory.md). Its acceptance is separate from
+the historical V3 results below.
 
 ## Build
 
@@ -87,9 +93,12 @@ existing shell block, insert the bundle fetch between these original commands:
 
 ```bash
 git -C /src/vllm fetch --depth 256 origin "${VLLM_REF}"
-git -C /src/vllm fetch /tmp/dcp-source.bundle ds4-v9-rc1-dcp8-v3
+git -C /src/vllm fetch /tmp/dcp-source.bundle ds4-v9-rc1-dcp8-compressor-memory
 git -C /src/vllm checkout --detach "${VLLM_REVISION}"
 ```
+
+The command above names the current compact-memory delivery branch. For the
+frozen V3-only bundle, its original branch name is `ds4-v9-rc1-dcp8-v3`.
 
 ## Runtime selection
 
