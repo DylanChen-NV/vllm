@@ -1,5 +1,15 @@
 # DeepSeek V4 compressor memory
 
+This page records the compact-compressor stages with
+`VLLM_DS4_PREFILL_MEMORY_OPT=0`. For the additional attention/indexer memory
+fix and current full-chunk results, see [prefill memory](dcp_prefill_memory.md).
+The full-chunk failures below describe the compressor-only implementation.
+Historical cohort-prefill timings on this page use generation time minus
+the scheduling gate window. That window can include pending asynchronous
+prefill at the first decode boundary; these figures are not request TTFT or
+complete prefill latency. The new prefill-memory page uses measured complete
+generation wall time and the steady decode completion interval.
+
 This work separates transient FP32 compressor activations from persistent
 per-request history. The original V3 out-of-bounds fix and communication kernels
 remain part of this branch. This change addresses an additional memory problem;
@@ -120,8 +130,8 @@ has matched both stages and the original selected-token logprobs exactly
 across a C128 decode boundary. Earlier compact
 R2/R3 finite-output capacity runs do not establish numerical correctness.
 Historical V3 acceptance in `dcp8_v3_source.md` also does not establish this
-new implementation's acceptance. Final delivery must replace this status
-with the measured long-request, repeated-process, memory, and latency results.
+implementation's acceptance. The measured long-request, repeated-process,
+memory, and latency results follow below.
 
 The compact arithmetic has since passed two independent BS16 processes per
 stage at prompt length 131071 and 1025 output tokens, with a 32768-token chunk

@@ -22,6 +22,8 @@ complete V3 implementation; no earlier patch archive is required.
 The optional compact compressor implementation is described in
 [Compressor memory](dcp_compressor_memory.md). Its acceptance is separate from
 the historical V3 results below.
+The additional local-head buffers and bounded full-chunk attention/indexer
+temporaries are described in [Prefill memory](dcp_prefill_memory.md).
 
 ## Build
 
@@ -93,12 +95,13 @@ existing shell block, insert the bundle fetch between these original commands:
 
 ```bash
 git -C /src/vllm fetch --depth 256 origin "${VLLM_REF}"
-git -C /src/vllm fetch /tmp/dcp-source.bundle ds4-v9-rc1-dcp8-compressor-memory
+git -C /src/vllm fetch /tmp/dcp-source.bundle ds4-v9-rc1-dcp8-prefill-memory
 git -C /src/vllm checkout --detach "${VLLM_REVISION}"
 ```
 
-The command above names the current compact-memory delivery branch. For the
-frozen V3-only bundle, its original branch name is `ds4-v9-rc1-dcp8-v3`.
+The command above names the prefill-memory branch. The earlier compact-state
+bundle uses `ds4-v9-rc1-dcp8-compressor-memory`; the frozen V3-only bundle uses
+`ds4-v9-rc1-dcp8-v3`.
 
 ## Runtime selection
 
