@@ -1,0 +1,23 @@
+# Same validation setup as chunk8k.yaml; larger global scheduling budget.
+tensor-parallel-size: 8
+decode-context-parallel-size: 8
+enable-expert-parallel: true
+dcp-comm-backend: ag_rs
+cp-kv-cache-interleave-size: 1
+dtype: bfloat16
+kv-cache-dtype: fp8
+block-size: 256
+moe-backend: deep_gemm
+linear-backend: deep_gemm
+all2all-backend: deepep_low_latency
+max-model-len: 132096
+max-num-seqs: 16
+max-num-batched-tokens: 32768
+enable-chunked-prefill: true
+enable-prefix-caching: false
+disable-hybrid-kv-cache-manager: false
+disable-custom-all-reduce: true
+kv-cache-memory-bytes: 2147483648
+gpu-memory-utilization: 0.94
+compilation-config:
+  cudagraph_mode: PIECEWISE

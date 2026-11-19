@@ -12,10 +12,14 @@ COPY vllm/ ./vllm/
 COPY csrc/ds4_comm_v3/ ./csrc/ds4_comm_v3/
 COPY tools/build_ds4_comm.py ./tools/build_ds4_comm.py
 COPY tools/install_ds4_source.py ./tools/install_ds4_source.py
+COPY tools/check_ds4_install.py ./tools/check_ds4_install.py
+COPY tools/audit_ds4_workers.py ./tools/audit_ds4_workers.py
+COPY examples/deepseek_v4/dcp8_release/ ./configs/
 RUN ln -s /opt/ds4-venv .venv && \
     .venv/bin/python tools/build_ds4_comm.py \
       --source-commit "${SOURCE_COMMIT}" \
       --cuda-architectures "${CUDA_ARCHITECTURES}" --jobs "${MAX_JOBS}" && \
     .venv/bin/python tools/install_ds4_source.py --source-commit "${SOURCE_COMMIT}"
 LABEL ai.ds4.source.commit="${SOURCE_COMMIT}"
+ENV VLLM_DS4_RELEASE_EXPECTED_COMMIT=${SOURCE_COMMIT}
 WORKDIR /workspace

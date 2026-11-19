@@ -1,5 +1,8 @@
 # DeepSeek V4 DCP8 prefill memory
 
+For the published branch, explicit configurations, physical headroom and
+worker checks, see [release instructions](dcp8_release.md).
+
 This opt-in change builds on [compact compressor memory](dcp_compressor_memory.md).
 Stage 2 removes the cross-layer FP32 state replication for in-flight tokens.
 The additional work here bounds attention and indexer temporaries that still

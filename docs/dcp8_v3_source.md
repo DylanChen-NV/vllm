@@ -1,5 +1,9 @@
 # DeepSeek V4 DCP8 source delivery
 
+For the current fork release, configurations and worker checks, start with
+[release instructions](dcp8_release.md). This page retains the original
+source integration details and historical V3 acceptance.
+
 This branch starts at `ISEEKYAN/vllm` commit
 `1a6542cdebbaabbf9972c358de8d6baa54e46b0c` (`ds4-v9-rc1`). It contains the
 complete V3 implementation; no earlier patch archive is required.
