@@ -461,6 +461,7 @@ class SingleTypeKVCacheManager(ABC):
             use_eagle=self.use_eagle,
             retention_interval=retention_interval,
             reachable_boundaries=reachable_boundaries,
+            dcp_world_size=self.dcp_world_size,
         )
         self.block_pool.cache_full_blocks(
             request=request,
@@ -484,6 +485,7 @@ class SingleTypeKVCacheManager(ABC):
         use_eagle: bool,
         retention_interval: int | None = None,
         reachable_boundaries: Sequence[int] = (),
+        dcp_world_size: int = 1,
     ) -> list[bool] | None:
         """Per-block mask for ``cache_full_blocks``. ``None`` means cache
         every (non-null) block — the default for full attention.
@@ -907,23 +909,29 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         assert isinstance(kv_cache_spec, SlidingWindowSpec), (
             "SlidingWindowManager can only be used for sliding window groups"
         )
-        assert dcp_world_size == 1, "DCP not support sliding window attn now."
+        if isinstance(kv_cache_spec, SlidingWindowMLASpec):
+            if kv_cache_spec.dcp_replicated:
+                dcp_world_size = 1
+            assert dcp_world_size == 1 or kv_cache_spec.model_version == "deepseek_v4"
+        else:
+            assert dcp_world_size == 1, "DCP not support sliding window attn now."
         assert pcp_world_size == 1, "PCP not support sliding window attn now."
+        block_size = kv_cache_spec.block_size * dcp_world_size
         # Fine-grained partial hits are not supported for sliding window now
-        assert alignment_tokens % kv_cache_spec.block_size == 0, (
+        assert alignment_tokens % block_size == 0, (
             "SlidingWindowManager does not support fine-grained (partial) cache hits"
         )
         block_hashes = resolve_block_hashes(
             block_hashes,
             block_pool.hash_block_size,
-            kv_cache_spec.block_size,
+            block_size,
             supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
             alignment_tokens=alignment_tokens,
         )
 
         # The number of contiguous blocks needed for a prefix cache hit.
         sliding_window_contiguous_blocks = cls._contiguous_blocks_for_hit(
-            kv_cache_spec.sliding_window, kv_cache_spec.block_size, drop_eagle_block
+            kv_cache_spec.sliding_window, block_size, drop_eagle_block
         )
 
         # TODO: reduce i by sliding_window_contiguous_blocks when cache miss, to
@@ -931,12 +939,11 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # O(max_num_blocks / sliding_window_contiguous_blocks +
         # sliding_window_contiguous_blocks),
         # which is good for low cache hit rate scenarios.
-        max_num_blocks = max_length // kv_cache_spec.block_size
+        max_num_blocks = max_length // block_size
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [block_pool.null_block] * max_num_blocks
             for _ in range(len(kv_cache_group_ids))
         )
-        block_size = kv_cache_spec.block_size
         num_contiguous_blocks = 0
         match_found = False
         # Search from right to left and early stop when a match is found.
@@ -1000,14 +1007,20 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         use_eagle: bool,
         retention_interval: int | None = None,
         reachable_boundaries: Sequence[int] = (),
+        dcp_world_size: int = 1,
     ) -> list[bool] | None:
         assert isinstance(kv_cache_spec, SlidingWindowSpec)
         if alignment_tokens is None:
             # Fast path: when the coordinator imposes no alignment constraint.
             return None
-        assert alignment_tokens % kv_cache_spec.block_size == 0
-
-        block_size = kv_cache_spec.block_size
+        if isinstance(kv_cache_spec, SlidingWindowMLASpec):
+            if kv_cache_spec.dcp_replicated:
+                dcp_world_size = 1
+            assert dcp_world_size == 1 or kv_cache_spec.model_version == "deepseek_v4"
+        else:
+            assert dcp_world_size == 1, "DCP not support sliding window attn now."
+        block_size = kv_cache_spec.block_size * dcp_world_size
+        assert alignment_tokens % block_size == 0
         # Contiguous blocks a hit needs at a boundary (incl. the EAGLE peek).
         need = cls._contiguous_blocks_for_hit(
             window_size=kv_cache_spec.sliding_window,
@@ -1363,6 +1376,7 @@ class MambaManager(SingleTypeKVCacheManager):
         use_eagle: bool,
         retention_interval: int | None = None,
         reachable_boundaries: Sequence[int] = (),
+        dcp_world_size: int = 1,
     ) -> list[bool] | None:
         """Sparse Mamba state-snapshot retention.
 
@@ -1857,13 +1871,36 @@ def get_manager_for_kv_cache_spec(
     assert manager_class is not None, (
         f"No manager registered for KVCacheSpec {type(kv_cache_spec)}"
     )
+    from vllm.v1.dcp_state_layout import replicated
+
+    if replicated(kv_cache_spec):
+        kwargs["dcp_world_size"] = 1
+        assert kwargs.get("pcp_world_size", 1) == 1
+    if (
+        isinstance(kv_cache_spec, SlidingWindowMLASpec)
+        and kv_cache_spec.compressor_workspace
+    ):
+        from vllm.v1.core.compressor_state_manager import CompressorStateManager
+
+        manager_class = CompressorStateManager
     # SlidingWindow / ChunkedLocalAttention managers recycle blocks;
     # the runtime admission cap must match the recycling-aware bound the
     # startup pool sizer uses (single source of truth: the spec method).
     # R-SWA also recycles gap blocks but peak physical KV still fits the
     # full-attention bound (prefix + window <= max_model_len), so it inherits
     # FullAttentionSpec sizing without a separate admission cap.
-    if isinstance(
+    if (
+        isinstance(kv_cache_spec, SlidingWindowMLASpec)
+        and kv_cache_spec.model_version == "deepseek_v4"
+    ):
+        kwargs["max_admission_blocks_per_request"] = (
+            kv_cache_spec.max_admission_blocks_per_request(
+                max_in_flight_tokens=max_in_flight_tokens,
+                max_model_len=max_model_len,
+                dcp_world_size=kwargs.get("dcp_world_size", 1),
+            )
+        )
+    elif isinstance(
         kv_cache_spec,
         (SlidingWindowSpec, ChunkedLocalAttentionSpec),
     ):
@@ -1873,11 +1910,6 @@ def get_manager_for_kv_cache_spec(
                 max_model_len=max_model_len,
             )
         )
-    from vllm.v1.dcp_state_layout import replicated
-
-    if replicated(kv_cache_spec):
-        kwargs["dcp_world_size"] = 1
-        assert kwargs.get("pcp_world_size", 1) == 1
     manager = manager_class(kv_cache_spec, **kwargs)
     return manager
 

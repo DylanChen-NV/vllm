@@ -75,7 +75,8 @@ def test_install_verification_rejects_modified_bytes(
         CHECK.verify_installation(COMMIT, package_root=installed)
 
 
-def test_worker_audit_deduplicates_shared_workspace_and_paged_pool() -> None:
+@pytest.mark.parametrize("paged_tails", [False, True])
+def test_worker_audit_deduplicates_shared_workspace_and_paged_pool(paged_tails) -> None:
     fields = (
         "main",
         "indexer",
@@ -89,6 +90,8 @@ def test_worker_audit_deduplicates_shared_workspace_and_paged_pool() -> None:
         **{name: torch.empty(1, dtype=torch.uint8) for name in fields}
     )
     workspace.indexer = workspace.main
+    if paged_tails:
+        del workspace.request_indices
     paged = torch.empty(4, dtype=torch.uint8)
 
     def layer(tensor: Any, compact: Any) -> Any:
@@ -100,14 +103,16 @@ def test_worker_audit_deduplicates_shared_workspace_and_paged_pool() -> None:
                 compress_ratio=4,
             )
             if compact is None
+            else SimpleNamespace(dcp_replicated=True, compressor_workspace=True)
+            if paged_tails
             else None,
         )
 
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(
             static_forward_context={
-                "tail1": layer(torch.empty(2), workspace),
-                "tail2": layer(torch.empty(2), workspace),
+                "tail1": layer(paged if paged_tails else torch.empty(2), workspace),
+                "tail2": layer(paged if paged_tails else torch.empty(2), workspace),
                 "paged1": layer(paged, None),
                 "paged2": layer(paged, None),
             }
@@ -122,7 +127,8 @@ def test_worker_audit_deduplicates_shared_workspace_and_paged_pool() -> None:
         )
     )
     report = CHECK.describe_worker(worker, rank=7, tp_size=8, dcp_size=8, ep_size=8)
-    assert report["compressor_tail_bytes"] == 16
-    assert report["compressor_workspace_bytes"] == 6
+    assert report["compressor_tail_bytes"] == (0 if paged_tails else 16)
+    assert report["compressor_workspace_bytes"] == (5 if paged_tails else 6)
+    assert report["paged_compressor_state_view_bytes"] == (8 if paged_tails else 0)
     assert report["paged_cache_storage_bytes"] == 4
     assert [row["effective_dcp_divisor"] for row in report["layers"]] == [1, 1, 8, 8]

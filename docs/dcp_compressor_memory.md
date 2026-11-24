@@ -1,5 +1,11 @@
 # DeepSeek V4 compressor memory
 
+This page preserves historical compact-state measurements with private request
+tails and prefix caching disabled. The [prefix/FULL repair](dcp8_prefix_graph.md)
+uses managed paged tails/checkpoints instead; those views share the physical KV
+pool. Historical private-tail byte counts below are not extra allocations in
+the repaired implementation.
+
 This page records the compact-compressor stages with
 `VLLM_DS4_PREFILL_MEMORY_OPT=0`. For the additional attention/indexer memory
 fix and current full-chunk results, see [prefill memory](dcp_prefill_memory.md).
@@ -64,7 +70,7 @@ when the scheduled request order changes. C128 boundary decisions use the
 original kernel's exact GPU positions: V2 CPU computed-token counts can be
 upper bounds under asynchronous scheduling.
 
-Explicit activation requires Model Runner V2, PP1, PCP1, prefix caching off,
+Explicit activation requires Model Runner V2, PP1, PCP1,
 no speculative decoding, and no ubatching. Unsupported configurations fail
 before allocating compact state. Initial validation targets the existing
 single-node eight-H100 software baseline. This is inference work; RL/optimizer

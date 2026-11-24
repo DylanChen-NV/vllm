@@ -54,9 +54,15 @@ def test_compact_compressor_uses_gpu_boundary_with_async_cpu_upper_bound(stage):
 
     workspace = CompressorWorkspace(32, 2, 1024, "cuda", stage)
     raw = torch.randn(128, 1024, device="cuda")
-    tails = torch.zeros(2, 128, 1024, device="cuda")
-    tails[1, :127].copy_(raw[:127])
+    tails = torch.zeros(17, 8, 1024, device="cuda")
+    tails[1:].view(128, 1024)[:127].copy_(raw[:127])
+    persistent = SimpleNamespace(
+        block_table=torch.arange(1, 17, dtype=torch.int32, device="cuda")[None],
+        block_size=8,
+        slot_mapping=torch.tensor([135], dtype=torch.int64, device="cuda"),
+    )
     batch = SimpleNamespace(
+        num_tokens_after_padding=1,
         num_scheduled_tokens=np.array([1], dtype=np.int32),
         num_computed_tokens_np=np.array([128], dtype=np.int32),
         query_start_loc=torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
@@ -81,7 +87,9 @@ def test_compact_compressor_uses_gpu_boundary_with_async_cpu_upper_bound(stage):
     compressor.overlap = compressor.use_fp4_cache = False
     compressor.ape = torch.nn.Parameter(torch.zeros(128, 512, device="cuda"))
     compressor.norm = SimpleNamespace(weight=norm)
-    compressor.state_cache = SimpleNamespace(kv_cache=tails, prefix="state")
+    compressor.state_cache = SimpleNamespace(
+        kv_cache=tails, prefix="state", sliding_window=128
+    )
     compressor.k_cache_prefix = "cache"
     compressor._static_forward_context = {"cache": SimpleNamespace(kv_cache=observed)}
     compressor._quant_block, compressor._token_stride, compressor._scale_dim = (
@@ -93,7 +101,11 @@ def test_compact_compressor_uses_gpu_boundary_with_async_cpu_upper_bound(stage):
     if stage == 2:
         data = workspace.projection(1, 512, 1).copy_(data)
     context = SimpleNamespace(
-        attn_metadata={METADATA_KEY: metadata, "cache": cache_metadata},
+        attn_metadata={
+            METADATA_KEY: metadata,
+            "state": persistent,
+            "cache": cache_metadata,
+        },
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
     with patch(
@@ -160,7 +172,7 @@ def test_compact_compressor_projection_preserves_fp32_output(
 @pytest.mark.parametrize("stage", [1, 2])
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA compact workspace")
 def test_compact_compressor_tail_survives_batch_reordering(head_dim, ratio, stage):
-    """Persistent tails follow request slots when the next chunk reorders requests."""
+    """Paged tails survive reordering and a new request reusing the same prefix."""
     from vllm.models.deepseek_v4.common.ops.save_partial_states import (
         save_partial_states,
     )
@@ -170,10 +182,19 @@ def test_compact_compressor_tail_survives_batch_reordering(head_dim, ratio, stag
     window, width = coff * ratio, 2 * coff * head_dim
     workspace = CompressorWorkspace(512, 3, 1024, "cuda", stage)
     state = workspace.state(head_dim, coff)
-    tails = torch.full((3, window, width), float("nan"), device="cuda")
+    block = 4 if ratio == 4 else 8
+    pages = 1024 // block
+    tails = torch.full((3 * pages + 1, block, width), float("nan"), device="cuda")
+    tables = torch.arange(1, 3 * pages + 1, dtype=torch.int32, device="cuda").view(
+        3, pages
+    )
     starts = {0: 0, 2: 0}
     expected: dict[tuple[int, int], torch.Tensor] = {}
-    for order, lengths in [([2, 0], [ratio - 1, 3]), ([0, 2], [5, 2])]:
+    for order, lengths in [
+        ([2, 0], [ratio - 1, 3]),
+        ([0, 2], [5, 2]),
+        ([2, 0], [ratio + 3, ratio]),
+    ]:
         query_starts = np.concatenate(([0], np.cumsum(lengths))).astype(np.int32)
         positions = torch.cat(
             [
@@ -182,6 +203,7 @@ def test_compact_compressor_tail_survives_batch_reordering(head_dim, ratio, stag
             ]
         ).to(torch.int64)
         batch = SimpleNamespace(
+            num_tokens_after_padding=len(positions),
             num_scheduled_tokens=np.array(lengths, dtype=np.int32),
             num_computed_tokens_np=np.array([starts[slot] for slot in order]),
             query_start_loc=torch.tensor(query_starts, device="cuda"),
@@ -196,8 +218,20 @@ def test_compact_compressor_tail_survives_batch_reordering(head_dim, ratio, stag
             num_tokens=len(positions),
         )
         metadata = workspace.build_metadata(batch, len(positions), 2)
-        workspace.restore(tails, metadata, state)
+        table = tables[order].contiguous()
+        reqs = torch.repeat_interleave(
+            torch.arange(2, device="cuda"), torch.tensor(lengths, device="cuda")
+        )
+        slots = table[reqs, positions // block].long() * block + positions % block
+        persistent = SimpleNamespace(
+            block_table=table, block_size=block, slot_mapping=slots
+        )
+        workspace.restore(tails, persistent, metadata, state, window, ratio)
         for request_index, slot in enumerate(order):
+            if (starts[slot] + lengths[request_index]) // ratio == starts[
+                slot
+            ] // ratio:
+                continue
             for p in range(max(0, starts[slot] - window), starts[slot]):
                 physical = metadata.block_table[request_index, p]
                 torch.testing.assert_close(
@@ -220,7 +254,7 @@ def test_compact_compressor_tail_survives_batch_reordering(head_dim, ratio, stag
             ratio,
             in_place_kv=stage == 2,
         )
-        workspace.commit(tails, metadata, state)
+        workspace.commit(tails, persistent, metadata, state)
         for request_index, (slot, n) in enumerate(zip(order, lengths)):
             for j in range(n):
                 expected[slot, starts[slot] + j] = raw[
@@ -230,7 +264,10 @@ def test_compact_compressor_tail_survives_batch_reordering(head_dim, ratio, stag
             p = torch.arange(max(0, starts[slot] - window), starts[slot], device="cuda")
             reference = torch.stack([expected[slot, int(i)] for i in p.cpu()])
             torch.testing.assert_close(
-                tails[slot, p % window], reference, rtol=0, atol=0
+                tails[tables[slot, p // block].long(), p % block],
+                reference,
+                rtol=0,
+                atol=0,
             )
 
 
@@ -243,6 +280,7 @@ def test_compact_compressor_padding_does_not_touch_request_tail():
     state = workspace.state(512, 2)
     tails = torch.full((16, 8, 2048), 17.0, device="cuda")
     batch = SimpleNamespace(
+        num_tokens_after_padding=32,
         num_scheduled_tokens=np.full(16, 2, dtype=np.int32),
         num_computed_tokens_np=np.zeros(16, dtype=np.int32),
         query_start_loc=torch.arange(0, 33, 2, dtype=torch.int32, device="cuda"),
@@ -253,11 +291,167 @@ def test_compact_compressor_padding_does_not_touch_request_tail():
         num_tokens=32,
     )
     metadata = workspace.build_metadata(batch, 32, 16)
-    workspace.restore(tails, metadata, state)
-    workspace.commit(tails, metadata, state)
+    persistent = SimpleNamespace(
+        block_table=torch.zeros(16, 128, dtype=torch.int32, device="cuda"),
+        block_size=8,
+        slot_mapping=torch.full((32,), -1, dtype=torch.int64, device="cuda"),
+    )
+    workspace.restore(tails, persistent, metadata, state, 8, 4)
+    workspace.commit(tails, persistent, metadata, state)
     torch.testing.assert_close(tails, torch.full_like(tails, 17.0), rtol=0, atol=0)
     assert bool((metadata.slot_mapping == -1).all())
-    assert metadata.request_indices.data_ptr() == workspace.request_indices.data_ptr()
+    assert not metadata.valid_requests.any()
+
+
+@pytest.mark.parametrize(
+    "head,coff,block,window", [(512, 2, 4, 8), (128, 2, 4, 8), (512, 1, 8, 128)]
+)
+@pytest.mark.parametrize("query", [1, 4096])
+def test_dcp_compressor_paged_workspace_preserves_prefix_tail_and_padding(
+    head, coff, block, window, query
+):
+    """Sparse state checkpoints retain FP32 bytes in a strided packed pool."""
+    import numpy as np
+
+    from vllm.models.deepseek_v4.compressor_workspace import CompressorWorkspace
+
+    begin, padding = 257, 8
+    end = begin + query
+    width = head * coff * 2
+    count = math.ceil(end / block)
+    checkpoints = [p for p in (begin, 2048, 4096, end) if p <= end]
+    retained: set[int] = set()
+    for boundary in checkpoints:
+        retained.update(
+            range(max(0, boundary - window + 1) // block, math.ceil(boundary / block))
+        )
+    mapping = torch.zeros((2, count), dtype=torch.int32, device="cuda")
+    logical = sorted(retained)
+    mapping[0, logical] = torch.arange(
+        1, len(logical) + 1, device="cuda", dtype=torch.int32
+    ).flip(0)
+    backing = torch.full(
+        (len(logical) + 1, block * width + 256),
+        float("nan"),
+        device="cuda",
+        dtype=torch.float32,
+    )
+    paged = backing.as_strided(
+        (len(logical) + 1, block, width), (backing.stride(0), width, 1)
+    )
+    history = torch.arange(begin * width, dtype=torch.float32, device="cuda")
+    history = history.view(begin, width)
+    for position in range(max(0, begin - window), begin):
+        physical = int(mapping[0, position // block])
+        if physical:
+            paged[physical, position % block].copy_(history[position])
+    positions = torch.cat(
+        (
+            torch.arange(begin, end, device="cuda"),
+            torch.zeros(padding, device="cuda", dtype=torch.int64),
+        )
+    )
+    batch = SimpleNamespace(
+        num_tokens_after_padding=query + padding,
+        num_scheduled_tokens=np.array([query, padding]),
+        query_start_loc=torch.tensor(
+            [0, query, query + padding], device="cuda", dtype=torch.int32
+        ),
+        positions=positions,
+        seq_lens=torch.tensor([end, 0], dtype=torch.int32, device="cuda"),
+        is_padding=torch.arange(query + padding, device="cuda") >= query,
+    )
+    workspace = CompressorWorkspace(query + padding, 2, end + 128, "cuda", 1)
+    metadata = workspace.build_metadata(batch, query + padding, 2)
+    slots = mapping[0, positions[:query] // block].to(torch.int64) * block
+    slots += positions[:query] % block
+    slots = torch.cat(
+        (slots, torch.full((padding,), -1, device="cuda", dtype=torch.int64))
+    )
+    persistent = SimpleNamespace(
+        block_table=mapping, block_size=block, slot_mapping=slots
+    )
+    state = workspace.state(head, coff)
+    state.fill_(float("nan"))
+    ratio = 4 if window == 8 else 128
+    workspace.restore(paged, persistent, metadata, state, window, ratio)
+    prior = torch.arange(begin - window + 1, begin, device="cuda")
+    rows = metadata.block_table[0, prior].to(torch.int64)
+    if end // ratio > begin // ratio:
+        torch.testing.assert_close(state[rows, 0], history[prior], rtol=0, atol=0)
+    else:
+        assert state[rows, 0].isnan().all(), "No compressor boundary needs no tail read"
+    current = torch.arange(query * width, dtype=torch.float32, device="cuda")
+    current = current.view(query, width) + 100000
+    state[:query, 0].copy_(current)
+    workspace.commit(paged, persistent, metadata, state)
+    selected = positions[:query][mapping[0, positions[:query] // block] > 0]
+    physical = mapping[0, selected // block].to(torch.int64)
+    torch.testing.assert_close(
+        paged[physical, selected % block], current[selected - begin], rtol=0, atol=0
+    )
+    assert paged[0].isnan().all(), "Null/padded rows must remain untouched"
+
+
+@pytest.mark.parametrize(
+    "head,coff,block,window", [(512, 2, 4, 8), (128, 2, 4, 8), (512, 1, 8, 128)]
+)
+def test_dcp_workspace_large_stride_addressing(head, coff, block, window):
+    """A packed 1.6 MB page pool needs 64-bit addresses above page 5368."""
+    import numpy as np
+
+    from vllm.models.deepseek_v4.compressor_workspace import CompressorWorkspace
+
+    first_page, stride = 6000, 400000
+    begin, query = window, 128
+    end, width = begin + query, head * coff * 2
+    pages = math.ceil(end / block)
+    # Only touch the small state views; holes represent other layers in the pool.
+    backing = torch.empty(
+        (first_page + pages - 1) * stride + block * width,
+        dtype=torch.float32,
+        device="cuda",
+    )
+    paged = backing.as_strided((first_page + pages, block, width), (stride, width, 1))
+    mapping = torch.arange(
+        first_page, first_page + pages, device="cuda", dtype=torch.int32
+    )[None]
+    positions = torch.arange(begin, end, device="cuda")
+    batch = SimpleNamespace(
+        num_tokens_after_padding=query,
+        num_scheduled_tokens=np.array([query]),
+        query_start_loc=torch.tensor([0, query], device="cuda", dtype=torch.int32),
+        positions=positions,
+        seq_lens=torch.tensor([end], device="cuda", dtype=torch.int32),
+        is_padding=torch.zeros(query, device="cuda", dtype=torch.bool),
+    )
+    workspace = CompressorWorkspace(query, 1, end, "cuda", 1)
+    metadata = workspace.build_metadata(batch, query, 1)
+    slots = mapping[0, positions // block].long() * block + positions % block
+    persistent = SimpleNamespace(
+        block_table=mapping, block_size=block, slot_mapping=slots
+    )
+    history = torch.arange(begin * width, device="cuda", dtype=torch.float32).view(
+        begin, width
+    )
+    prior = torch.arange(begin, device="cuda")
+    paged[mapping[0, prior // block].long(), prior % block] = history
+    state = workspace.state(head, coff)
+    state.fill_(float("nan"))
+    workspace.restore(
+        paged, persistent, metadata, state, window, 4 if coff == 2 else 128
+    )
+    rows = metadata.block_table[0, prior].long()
+    torch.testing.assert_close(state[rows, 0], history, rtol=0, atol=0)
+    current = torch.randn(query, width, device="cuda")
+    state[:query, 0].copy_(current)
+    workspace.commit(paged, persistent, metadata, state)
+    torch.testing.assert_close(
+        paged[mapping[0, positions // block].long(), positions % block],
+        current,
+        rtol=0,
+        atol=0,
+    )
 
 
 def test_compute_global_topk_reuses_output_buffers():

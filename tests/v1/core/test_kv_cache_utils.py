@@ -2221,6 +2221,88 @@ def test_dcp_compressor_capacity_preserves_global_window(block_size, window, hea
     assert state.max_memory_usage_bytes(config) == reference_bytes
 
 
+@pytest.mark.parametrize("checkpoint_interval", [0, 2048])
+def test_compact_compressor_budget_saturates_at_context_limit(checkpoint_interval):
+    """Async in-flight budgets beyond the request length cannot add checkpoints."""
+    spec = SlidingWindowMLASpec(
+        block_size=8,
+        num_kv_heads=1,
+        head_size=1024,
+        dtype=torch.float32,
+        sliding_window=128,
+        model_version="deepseek_v4",
+        dcp_replicated=True,
+        compressor_workspace=True,
+        compressor_checkpoint_interval=checkpoint_interval,
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=8),
+        model_config=SimpleNamespace(max_model_len=131072),
+        max_in_flight_tokens=131072,
+    )
+    expected = spec.max_memory_usage_bytes(config)
+    config.max_in_flight_tokens *= 2
+    assert spec.max_memory_usage_bytes(config) == expected
+    if not checkpoint_interval:
+        config.max_in_flight_tokens = 8192
+        assert spec.max_memory_usage_bytes(config) == expected
+
+
+def test_compressor_checkpoint_is_not_visible_until_its_batch_completes():
+    """A same-batch hit would restore FP32 tails before their producer writes them."""
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.single_type_kv_cache_manager import get_manager_for_kv_cache_spec
+
+    spec = SlidingWindowMLASpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=2048,
+        dtype=torch.float32,
+        sliding_window=8,
+        model_version="deepseek_v4",
+        dcp_replicated=True,
+        compressor_workspace=True,
+        compressor_checkpoint_interval=16,
+    )
+    pool = BlockPool(num_gpu_blocks=100, enable_caching=True, hash_block_size=4)
+    manager = get_manager_for_kv_cache_spec(
+        spec,
+        max_model_len=64,
+        max_in_flight_tokens=32,
+        block_pool=pool,
+        enable_caching=True,
+        kv_cache_group_id=0,
+        scheduler_block_size=16,
+        dcp_world_size=8,
+        pcp_world_size=1,
+    )
+    request = make_request("producer", list(range(32)), block_size=4, hash_fn=sha256)
+    manager.allocate_new_blocks(request.request_id, 32, 32)
+
+    def hit(length):
+        return manager.find_longest_cache_hit(
+            request.block_hashes,
+            length,
+            [0],
+            pool,
+            spec,
+            False,
+            16,
+            dcp_world_size=8,
+        )[1]
+
+    manager.cache_blocks(request, 32)
+    assert hit(32) == 0, "Allocating pages does not make their FP32 contents ready"
+    request.num_computed_tokens = request.num_in_flight_tokens = 32
+    manager.cache_blocks(request, 32)
+    assert hit(32) == 0, "Optimistic async token counts do not complete a batch"
+    request.num_in_flight_tokens = 0
+    manager.remove_skipped_blocks(request.request_id, 32)
+    assert hit(16) == 16, "Completed checkpoints survive sliding-window recycling"
+    manager.free(request.request_id)
+    assert hit(32) == 32, "A completed final checkpoint outlives its request slot"
+
+
 def new_indexer_mla_spec(block_size=16):
     # Sparse-attention indexer k_cache: an MLAAttentionSpec with a much smaller
     # page size than the main MLA attention (uint8, small head), so their pages

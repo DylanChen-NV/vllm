@@ -4,6 +4,23 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize("heads", [16, 32, 64])
+@pytest.mark.parametrize("tokens", [1, 4, 16])
+def test_dcp_query_head_padding_keeps_queries_independent(heads, tokens):
+    """Bulk padding must preserve the same rows as padding each query alone."""
+    from vllm.models.deepseek_v4.nvidia.flashmla import _pad_dcp_query_heads
+
+    q = torch.arange(tokens * heads * 4, dtype=torch.float32).view(tokens, heads, 4)
+    original = q.clone()
+    observed = _pad_dcp_query_heads(q, 64)
+    independent = torch.cat([_pad_dcp_query_heads(row[None], 64) for row in original])
+    torch.testing.assert_close(observed, independent, rtol=0, atol=0)
+    torch.testing.assert_close(q, original, rtol=0, atol=0)
+    assert not observed[:, heads:].count_nonzero()
+    if heads == 64:
+        assert observed.data_ptr() == q.data_ptr()
+
+
 def test_dcp_profile_workspace_covers_long_context_c128(monkeypatch):
     """128K C128 metadata needs1152 slots even when C4 index_topk is512."""
     from types import SimpleNamespace

@@ -36,6 +36,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 if TYPE_CHECKING:
+    from vllm.models.deepseek_v4.compressor_workspace import WorkspaceMetadata
     from vllm.models.deepseek_v4.eager_scratch import DeepseekV4EagerScratchPool
 
 
@@ -179,12 +180,6 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
         assert compress_ratio in [4, 128]
         coff = 1 + (compress_ratio == 4)
         self.sliding_window = coff * compress_ratio
-        if compact_workspace is not None:
-            self.kv_cache = torch.empty(
-                (compact_workspace.max_requests, self.sliding_window, state_dim),
-                dtype=dtype,
-                device=compact_workspace.device,
-            )
         # Block size is constrained by tensor sharing between compressor states
         # and KV blocks. Since compressor states share the same physical tensor
         # as KV blocks, they must use the same page size.
@@ -200,8 +195,6 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
             raise ValueError(f"Invalid compress ratio: {compress_ratio}")
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
-        if self.compact_workspace is not None:
-            return None
         # fp8_ds_mla is the UE8M0 paged layout and needs 576B alignment. Plain
         # full-cache rows share state pages with contiguous KV pages, so padding
         # would break page matching.
@@ -215,6 +208,14 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
             alignment=576 if uses_fp8_ds_mla_layout else 512,
             model_version="deepseek_v4",
             dcp_replicated=True,
+            compressor_workspace=self.compact_workspace is not None,
+            compressor_checkpoint_interval=(
+                vllm_config.cache_config.block_size
+                * vllm_config.parallel_config.decode_context_parallel_size
+                if self.compact_workspace is not None
+                and vllm_config.cache_config.enable_prefix_caching
+                else 0
+            ),
         )
 
     def forward(self): ...
@@ -374,13 +375,27 @@ class DeepseekCompressor(nn.Module):
         if not isinstance(attn_metadata, dict):
             return
 
+        persistent_metadata = cast(
+            CompressorMetadata, attn_metadata[self.state_cache.prefix]
+        )
+        state_metadata: CompressorMetadata | WorkspaceMetadata = persistent_metadata
+        paged_state = self.state_cache.kv_cache
+        state_cache = paged_state
         if self.compact_workspace is not None:
             from .compressor_workspace import METADATA_KEY
+            from .compressor_workspace import (
+                WorkspaceMetadata as SharedStateMetadata,
+            )
 
-            state_metadata = cast(CompressorMetadata, attn_metadata[METADATA_KEY])
-        else:
-            state_metadata = cast(
-                CompressorMetadata, attn_metadata[self.state_cache.prefix]
+            state_metadata = cast(SharedStateMetadata, attn_metadata[METADATA_KEY])
+            state_cache = self.compact_workspace.state(self.head_dim, self.coff)
+            self.compact_workspace.restore(
+                paged_state,
+                persistent_metadata,
+                state_metadata,
+                state_cache,
+                self.state_cache.sliding_window,
+                self.compress_ratio,
             )
         token_to_req_indices = state_metadata.token_to_req_indices
         slot_mapping = state_metadata.slot_mapping
@@ -389,11 +404,6 @@ class DeepseekCompressor(nn.Module):
         block_size = state_metadata.block_size
 
         # [num_blocks, block_size, kv_dim+score_dim], where kv_dim == score_dim
-        state_cache = self.state_cache.kv_cache
-        if self.compact_workspace is not None:
-            tail = state_cache
-            state_cache = self.compact_workspace.state(self.head_dim, self.coff)
-            self.compact_workspace.restore(tail, state_metadata, state_cache)
         # kv_state stored in first half, score_state stored in second half
         state_width = state_cache.shape[-1] // 2
         pdl_kwargs = (
@@ -424,7 +434,9 @@ class DeepseekCompressor(nn.Module):
             ),
         )
         if self.compact_workspace is not None:
-            self.compact_workspace.commit(tail, state_metadata, state_cache)
+            self.compact_workspace.commit(
+                paged_state, persistent_metadata, state_metadata, state_cache
+            )
 
         # full graph cannot branch on per-step CPU metadata after capture
         if (

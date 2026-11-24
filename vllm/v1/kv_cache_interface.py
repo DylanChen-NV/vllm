@@ -651,6 +651,8 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
     compress_ratio: int = 1
     model_version: str | None = None
     dcp_replicated: bool = False
+    compressor_workspace: bool = False
+    compressor_checkpoint_interval: int = 0
 
     def __post_init__(self):
         _apply_alignment_padding(self)
@@ -659,22 +661,40 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
     def storage_block_size(self) -> int:
         return self.block_size // self.compress_ratio
 
+    def max_admission_blocks_per_request(
+        self,
+        max_in_flight_tokens: int,
+        max_model_len: int,
+        *,
+        dcp_world_size: int = 1,
+    ) -> int:
+        if self.model_version != "deepseek_v4":
+            assert dcp_world_size == 1, "DCP not support sliding window."
+            return super().max_admission_blocks_per_request(
+                max_in_flight_tokens, max_model_len
+            )
+        shard_count = 1 if self.dcp_replicated else dcp_world_size
+        num_tokens = min(self.sliding_window - 1 + max_in_flight_tokens, max_model_len)
+        native_blocks = cdiv(num_tokens, self.block_size * shard_count) + 1
+        if not self.compressor_workspace:
+            return native_blocks
+        assert self.dcp_replicated and self.compressor_checkpoint_interval >= 0
+        tail_blocks = cdiv(self.sliding_window - 1, self.block_size) + 1
+        checkpoint_tails = (
+            cdiv(num_tokens, self.compressor_checkpoint_interval) + 2
+            if self.compressor_checkpoint_interval
+            else 2
+        )
+        return min(native_blocks, tail_blocks * checkpoint_tails)
+
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
         if self.model_version != "deepseek_v4":
             return super().max_memory_usage_bytes(vllm_config)
-
-        # DCP stripes logical tokens across ranks. The scheduler models one
-        # physical page as block_size * dcp_world_size logical tokens.
-        dcp_world_size = (
-            1
-            if self.dcp_replicated
-            else vllm_config.parallel_config.decode_context_parallel_size
+        max_blocks = self.max_admission_blocks_per_request(
+            max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+            max_model_len=vllm_config.model_config.max_model_len,
+            dcp_world_size=vllm_config.parallel_config.decode_context_parallel_size,
         )
-        num_tokens = min(
-            self.sliding_window - 1 + vllm_config.max_in_flight_tokens,
-            vllm_config.model_config.max_model_len,
-        )
-        max_blocks = cdiv(num_tokens, self.block_size * dcp_world_size) + 1
         return max_blocks * self.page_size_bytes
 
     @property
@@ -702,6 +722,9 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
         )
         replicated_set = {spec.dcp_replicated for spec in specs}
         assert len(replicated_set) == 1, "Mixed state/KV replication"
+        workspace_set = {spec.compressor_workspace for spec in specs}
+        checkpoint_set = {spec.compressor_checkpoint_interval for spec in specs}
+        assert len(workspace_set) == len(checkpoint_set) == 1
         cache_dtype_str_set = set(spec.cache_dtype_str for spec in specs)
         compress_ratio_set = set(spec.compress_ratio for spec in specs)
         model_version_set = set(spec.model_version for spec in specs)
@@ -730,6 +753,8 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
             compress_ratio=compress_ratio_set.pop(),
             model_version=model_version_set.pop(),
             dcp_replicated=replicated_set.pop(),
+            compressor_workspace=workspace_set.pop(),
+            compressor_checkpoint_interval=checkpoint_set.pop(),
         )
 
     def is_uniform_with_collection(
@@ -738,6 +763,9 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
         return all(
             isinstance(spec, SlidingWindowMLASpec)
             and spec.dcp_replicated == self.dcp_replicated
+            and spec.compressor_workspace == self.compressor_workspace
+            and spec.compressor_checkpoint_interval
+            == self.compressor_checkpoint_interval
             and spec.sliding_window == self.sliding_window
             for spec in kv_cache_specs.values()
         )

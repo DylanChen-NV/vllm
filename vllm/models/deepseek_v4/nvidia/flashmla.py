@@ -47,6 +47,12 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
 
+def _pad_dcp_query_heads(q: torch.Tensor, padded_heads: int) -> torch.Tensor:
+    if q.shape[1] >= padded_heads:
+        return q
+    return torch.nn.functional.pad(q, (0, 0, 0, padded_heads - q.shape[1]))
+
+
 def _batch_invariant_prefill_chunk_plan(
     metadata: "DeepseekSparseSWAMetadata",
     compress_ratio: int,
@@ -297,15 +303,9 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # only real TP-local heads so reduce-scatter restores the original
             # local head shard exactly.
             gathered_q = self.dcp_manager.query_gather(q[:, : self.n_local_heads])
-            gathered_heads = gathered_q.shape[1]
-            if gathered_heads < self.padded_heads:
-                # FlashMLA dispatches on the logical head dimension.
-                gathered_q.resize_(
-                    gathered_q.shape[0],
-                    self.padded_heads,
-                    gathered_q.shape[2],
-                )
-                gathered_q[:, gathered_heads:].zero_()
+            # Preserve each token row when FlashMLA needs more heads than DCP
+            # gathered (DCP2/4). The DCP8 path already has 64 heads.
+            gathered_q = _pad_dcp_query_heads(gathered_q, self.padded_heads)
             q = gathered_q
             kernel_output = torch.empty_like(q)
             if not fused_combine or (swa_metadata.num_prefills and not local_buffers):

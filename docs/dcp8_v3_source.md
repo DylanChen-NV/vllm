@@ -110,7 +110,7 @@ bundle uses `ds4-v9-rc1-dcp8-compressor-memory`; the frozen V3-only bundle uses
 ## Runtime selection
 
 Set `VLLM_BATCH_INVARIANT=1`. The optimized communicator requires DeepSeek V4,
-TP8, DCP1 or DCP8, PCP1, KV interleave 1, prefix caching disabled, and no
+TP8, DCP1 or DCP8, PCP1, KV interleave 1, and no
 speculative decoding. All eight ranks must run on one H100 node. Supported
 decode batches are 1, 2, 4, 8 and 16. Unsupported collective shapes, dtypes,
 explicit streams or layouts retain the native implementation. Communication
@@ -124,6 +124,11 @@ and chunked prefill are enabled; custom AllReduce is disabled. Both linear
 and MoE backends are `deep_gemm`, with `deepep_low_latency` for expert
 communication and PIECEWISE CUDA Graphs. The `fp8` KV option resolves to the
 model's `fp8_ds_mla` cache format.
+
+That recipe is the historical V3 measurement configuration. The
+[prefix/FULL repair](dcp8_prefix_graph.md) removes the old prefix-only
+communication gate and enables prefix caching with FULL decode graphs in the
+current 8K/32K release presets.
 
 Startup logs print the built source commit and private NCCL version. The
 installed `vllm/_ds4_comm_v3/source_manifest.json` records source checksums;

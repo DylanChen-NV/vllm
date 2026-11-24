@@ -16,14 +16,65 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     RSWAManager,
     SlidingWindowManager,
+    get_manager_for_kv_cache_spec,
 )
 from vllm.v1.kv_cache_interface import (
     ChunkedLocalAttentionSpec,
     RSWASpec,
+    SlidingWindowMLASpec,
     SlidingWindowSpec,
 )
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.parametrize(
+    "block,window,width", [(4, 8, 2048), (4, 8, 512), (8, 128, 1024)]
+)
+@pytest.mark.parametrize("caching", [False, True])
+def test_compressor_paged_state_bounds_physical_allocation(
+    block, window, width, caching
+):
+    """Large chunks allocate checkpoint tails and recycle activations across chunks."""
+    spec = SlidingWindowMLASpec(
+        block_size=block,
+        num_kv_heads=1,
+        head_size=width,
+        dtype=torch.float32,
+        sliding_window=window,
+        model_version="deepseek_v4",
+        dcp_replicated=True,
+        compressor_workspace=True,
+        compressor_checkpoint_interval=2048,
+    )
+    pool = BlockPool(num_gpu_blocks=1000, enable_caching=caching, hash_block_size=block)
+    manager = get_manager_for_kv_cache_spec(
+        spec,
+        max_model_len=131072,
+        max_in_flight_tokens=8192,
+        block_pool=pool,
+        enable_caching=caching,
+        kv_cache_group_id=0,
+        scheduler_block_size=2048,
+        dcp_world_size=8,
+        pcp_world_size=1,
+        needs_kv_cache_zeroing=True,
+    )
+    cap = spec.max_admission_blocks_per_request(8192, 131072, dcp_world_size=8)
+    for begin in range(0, 131072, 8192):
+        manager.remove_skipped_blocks("request", begin)
+        before = pool.get_num_free_blocks()
+        end = begin + 8192
+        predicted = manager.get_num_blocks_to_allocate(
+            "request", end, [], begin, 0, end
+        )
+        manager.allocate_new_blocks("request", end, end)
+        assert before - pool.get_num_free_blocks() == predicted
+        assert sum(not b.is_null for b in manager.req_to_blocks["request"]) <= cap
+        assert predicted < 8192 // block // 4
+        assert len(manager.take_new_block_ids()) == predicted
+    manager.free("request")
+    assert pool.get_num_free_blocks() == 999
 
 
 def get_sliding_window_manager(

@@ -14,10 +14,10 @@ max-model-len: 132096
 max-num-seqs: 16
 max-num-batched-tokens: 32768
 enable-chunked-prefill: true
-enable-prefix-caching: false
+enable-prefix-caching: true
 disable-hybrid-kv-cache-manager: false
 disable-custom-all-reduce: true
 kv-cache-memory-bytes: 2147483648
 gpu-memory-utilization: 0.94
 compilation-config:
-  cudagraph_mode: PIECEWISE
+  cudagraph_mode: FULL_AND_PIECEWISE

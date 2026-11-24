@@ -56,7 +56,6 @@ def enabled():
         and parallel.decode_context_parallel_size in (1, 8)
         and getattr(parallel, "prefill_context_parallel_size", 1) == 1
         and getattr(parallel, "cp_kv_cache_interleave_size", 1) == 1
-        and not config.cache_config.enable_prefix_caching
         and getattr(config, "speculative_config", None) is None
     )
 

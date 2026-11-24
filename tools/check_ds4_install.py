@@ -80,6 +80,7 @@ def describe_worker(
     paged: dict[int, int] = {}
     tails: dict[int, int] = {}
     workspace: dict[int, int] = {}
+    paged_state_view_bytes = 0
     layers = []
     for name, layer in config.compilation_config.static_forward_context.items():
         tensor = getattr(layer, "kv_cache", None)
@@ -89,9 +90,14 @@ def describe_worker(
             continue
         storage = tensor.untyped_storage()
         compact = getattr(layer, "compact_workspace", None)
-        target = tails if compact is not None else paged
-        target[storage.data_ptr()] = storage.nbytes()
         spec = layer.get_kv_cache_spec(config)
+        paged_state = compact is not None and getattr(
+            spec, "compressor_workspace", False
+        )
+        target = tails if compact is not None and not paged_state else paged
+        target[storage.data_ptr()] = storage.nbytes()
+        if paged_state:
+            paged_state_view_bytes += tensor.numel() * tensor.element_size()
         replicated = compact is not None or getattr(spec, "dcp_replicated", False)
         if compact is not None:
             for field in (
@@ -103,7 +109,10 @@ def describe_worker(
                 "request_indices",
                 "valid_requests",
             ):
-                backing = getattr(compact, field).untyped_storage()
+                value = getattr(compact, field, None)
+                if value is None:
+                    continue
+                backing = value.untyped_storage()
                 workspace[backing.data_ptr()] = backing.nbytes()
         layers.append(
             {
@@ -114,6 +123,7 @@ def describe_worker(
                 "spec": type(spec).__name__ if spec is not None else None,
                 "compress_ratio": getattr(spec, "compress_ratio", None),
                 "compact_tail": compact is not None,
+                "paged_compressor_state": paged_state,
                 "effective_dcp_divisor": 1 if replicated else dcp_size,
             }
         )
@@ -135,12 +145,19 @@ def describe_worker(
         "max_model_len": config.model_config.max_model_len,
         "max_num_seqs": config.scheduler_config.max_num_seqs,
         "max_num_batched_tokens": config.scheduler_config.max_num_batched_tokens,
+        "prefix_caching_enabled": getattr(
+            getattr(config, "cache_config", None), "enable_prefix_caching", None
+        ),
+        "cudagraph_mode": getattr(
+            getattr(config.compilation_config, "cudagraph_mode", None), "name", None
+        ),
         "requested_memory_stage": os.environ.get(
             "VLLM_DS4_COMPRESSOR_MEMORY_STAGE", "0"
         ),
         "requested_prefill_opt": os.environ.get("VLLM_DS4_PREFILL_MEMORY_OPT", "0"),
         "paged_cache_storage_bytes": sum(paged.values()),
         "compressor_tail_bytes": sum(tails.values()),
+        "paged_compressor_state_view_bytes": paged_state_view_bytes,
         "compressor_workspace_bytes": sum(workspace.values()),
         "local_q_shapes": list(scratch.values()),
         "profiled_metadata_reused": all(reused) if reused else None,
@@ -173,6 +190,9 @@ class DS4ReleaseAuditExtension:
             else 1,
         )
         state["installation"] = installed
+        from vllm.distributed.device_communicators.ds4_collectives import runtime_state
+
+        state["communication"] = runtime_state()
         native_root = Path(installed["vllm_root"]) / "_ds4_comm_v3"
         state["loaded_native_paths"] = sorted(
             {

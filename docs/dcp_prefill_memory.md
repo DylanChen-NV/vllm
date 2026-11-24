@@ -3,6 +3,10 @@
 For the published branch, explicit configurations, physical headroom and
 worker checks, see [release instructions](dcp8_release.md).
 
+The tables on this page record the previous prefix-disabled implementation.
+The [prefix/FULL repair](dcp8_prefix_graph.md) replaces private request tails
+with managed paged tails/checkpoints while retaining these prefill optimizations.
+
 This opt-in change builds on [compact compressor memory](dcp_compressor_memory.md).
 Stage 2 removes the cross-layer FP32 state replication for in-flight tokens.
 The additional work here bounds attention and indexer temporaries that still
@@ -24,7 +28,7 @@ export VLLM_DS4_PREFILL_MEMORY_OPT=1
 The new flag defaults to `0`. It requires CUDA, Stage 2, batch invariance,
 communication fusion, TP8/DCP8 with `ag_rs`, KV interleave 1, 64 attention
 heads of dimension 512, and FP8 MLA cache. Stage 2 also requires PP1, PCP1,
-prefix caching off, no speculative decoding and no ubatching. Unsupported
+no speculative decoding and no ubatching. Unsupported
 explicit activation fails before model execution. There is no autotuning.
 Use flag `0` for TP8/DCP1. Keep the existing communication optimization enabled.
 

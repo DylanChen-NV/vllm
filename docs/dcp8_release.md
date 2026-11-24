@@ -1,7 +1,9 @@
 # DeepSeek V4 DCP8 release
 
 Repository: <https://github.com/DylanChen-NV/vllm>.
-Branch: `ds4-v9-rc1-dcp8-prefill-memory`.
+Working repair branch: `fix/ds4-v9-rc1-dcp8-prefix-fullgraph`, based on
+`ds4-v9-rc1-dcp8-prefill-memory` at
+`402eda9562158e2dadfbed8291af30497f250530`. The published branch is unchanged.
 
 The branch contains all implementation, build/install tools, checks and
 configuration examples. The companion archive contains documentation,
@@ -10,10 +12,12 @@ executable tools, libraries or weights. Older patch archives are unnecessary.
 The Git starting point is `1a6542cdebbaabbf9972c358de8d6baa54e46b0c`
 from `ISEEKYAN/vllm:ds4-v9-rc1`.
 
-The validated inference implementation is
-`1b19eae9ac4ee93566068b205a5d9403e4d3ff54`. Subsequent release work adds
-documentation, configuration and inspection tools without changing inference
-code under `vllm/` or collective kernels under `csrc/`.
+The previous prefill-memory implementation was validated at
+`1b19eae9ac4ee93566068b205a5d9403e4d3ff54`. This repair adds paged compressor
+checkpoints for prefix caching and enables the existing FULL decode graph path.
+See [prefix and FULL graphs](dcp8_prefix_graph.md) for implementation, new
+acceptance and scope. Historical memory tables below remain reference results
+from the previous implementation, with prefix caching disabled.
 
 ## Build and install
 
@@ -21,7 +25,7 @@ Use the full commit in the companion `release_manifest.json` for a pinned
 checkout. Initially fetch the branch:
 
 ```bash
-git clone --branch ds4-v9-rc1-dcp8-prefill-memory \
+git clone --branch fix/ds4-v9-rc1-dcp8-prefix-fullgraph \
   https://github.com/DylanChen-NV/vllm.git
 cd vllm
 docker build -f docker/Dockerfile.dcp8_v3 \
@@ -49,7 +53,8 @@ cd /tmp
 
 Validated scope: one eight-H10080GB/NV18 node, TP8/EP8/DCP8, FP8 experts
 with DeepGEMM, FP8 MLA cache, Model Runner V2, batch invariance, PP1/PCP1,
-no prefix caching, speculative decoding or ubatching. Software pins include
+prefix caching and FULL decode graphs, without speculative decoding or ubatching.
+Software pins include
 Python 3.12, PyTorch 2.13.0+cu130, CUDA 13 and private NCCL 2.29.7.
 MXFP4/Marlin, other hardware and production RL have no new long-context
 acceptance in this release.
@@ -71,8 +76,8 @@ setting. To return to the previous Stage 2 path, set
 `VLLM_DS4_PREFILL_MEMORY_OPT=0`, retain Stage 2 and use an 8K/32K budget.
 TP8/DCP1 requires the prefill optimization flag zero.
 
-Both examples set 16 request slots and a 2 GiB KV pool, matching the measured
-fixed-pool case. Explicit `kv-cache-memory-bytes` overrides automatic sizing.
+Both examples enable prefix caching and `FULL_AND_PIECEWISE`, with 16 request
+slots and a 2 GiB KV pool. Explicit `kv-cache-memory-bytes` overrides automatic sizing.
 To use automatic budgeting, remove that key; utilization 0.94 then applies.
 The 2 GiB example is not a universal capacity setting for other workloads.
 
@@ -145,9 +150,13 @@ cd /tmp
 
 Check all eight commits/installed paths, actual TP/DCP/EP sizes, local Q
 shape `[budget, 8, 512]` and `profiled_metadata_reused: true`. Compressed
-C4/indexer/C128 and ordinary SWA caches use DCP8. Compact FP32 tails remain
-CP1 by design: 16 request slots total 195297280 bytes (186.25 MiB) per rank.
-The shared compressor workspace is counted once.
+C4/indexer/C128 compressed caches and ordinary SWA caches use DCP8. FP32
+compressor tails/checkpoints remain CP1 and now share the managed physical KV
+pool. `compressor_tail_bytes` is zero for this paged implementation;
+`paged_compressor_state_view_bytes` reports logical views of that same pool and
+must not be added to `paged_cache_storage_bytes`. The previous implementation's
+186.25 MiB private tails are historical. The shared workspace is counted once.
+Check prefix/FULL settings and enabled V3 communication in every worker report.
 
 The audit inspects initialization, not numerical generation. Optional
 `--load-format dummy --max-model-len 4096` is an initialization smoke only.

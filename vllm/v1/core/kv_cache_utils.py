@@ -626,13 +626,17 @@ def resolve_kv_cache_block_sizes(
     dcp = vllm_config.parallel_config.decode_context_parallel_size
     groups = kv_cache_config.kv_cache_groups
 
+    from vllm.v1.dcp_state_layout import replicated
+
     if len(groups) <= 1:
-        bs = cache_config.block_size * dcp
+        shard_count = 1 if groups and replicated(groups[0].kv_cache_spec) else dcp
+        bs = cache_config.block_size * shard_count
         return bs, bs
 
     group_block_sizes = [
         g.kv_cache_spec.block_size * dcp
         if isinstance(g.kv_cache_spec, AttentionSpec)
+        and not replicated(g.kv_cache_spec)
         else g.kv_cache_spec.block_size
         for g in groups
     ]

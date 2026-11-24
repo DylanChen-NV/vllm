@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Request-local compressor tails and a model-wide transient workspace."""
+"""Model-wide transient FP32 state with prefix-compatible paged tails."""
 
 import os
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -12,26 +13,36 @@ from vllm.triton_utils import tl, triton
 METADATA_KEY = "_ds4_compact_compressor"
 
 
-def compressor_memory_stage(vllm_config: Any) -> int:
+def compressor_memory_stage(config: Any) -> int:
     stage = int(os.environ.get("VLLM_DS4_COMPRESSOR_MEMORY_STAGE", "0"))
     if stage not in (0, 1, 2):
         raise ValueError("VLLM_DS4_COMPRESSOR_MEMORY_STAGE must be 0, 1, or 2")
-    if stage:
-        if not vllm_config.use_v2_model_runner:
-            raise ValueError("Compact compressor state requires Model Runner V2")
-        parallel = vllm_config.parallel_config
-        if (
-            parallel.pipeline_parallel_size != 1
-            or parallel.prefill_context_parallel_size != 1
-            or parallel.use_ubatching
-            or vllm_config.cache_config.enable_prefix_caching
-            or vllm_config.speculative_config is not None
-        ):
-            raise ValueError(
-                "Compact compressor state requires PP1/PCP1, no ubatching, "
-                "prefix caching, or speculative decoding"
-            )
+    if stage and (
+        not config.use_v2_model_runner
+        or config.parallel_config.pipeline_parallel_size != 1
+        or config.parallel_config.prefill_context_parallel_size != 1
+        or config.parallel_config.use_ubatching
+        or config.speculative_config is not None
+        or config.kv_transfer_config is not None
+    ):
+        raise NotImplementedError(
+            "Shared DSv4 compressor state requires V2, PP-local batches, "
+            "no PCP/ubatching/speculation/KV transfer"
+        )
     return stage
+
+
+@dataclass
+class WorkspaceMetadata:
+    block_table: torch.Tensor
+    slot_mapping: torch.Tensor
+    token_to_req_indices: torch.Tensor
+    query_start_loc: torch.Tensor
+    seq_lens: torch.Tensor
+    valid_requests: torch.Tensor
+    block_size: int = 1
+    c128_boundary: None = None
+    num_decode_tokens: None = None
 
 
 class CompressorWorkspace:
@@ -44,11 +55,10 @@ class CompressorWorkspace:
         max_model_len: int,
         device: str,
         stage: int,
-    ) -> None:
+    ):
         self.stage = stage
-        self.device = device
-        self.max_requests = max_requests
         self.max_tokens = max_tokens
+        self.max_requests = max_requests
         self.rows = max_tokens + max_requests * self.tail_slots
         self.main = torch.empty(self.rows * 2048, dtype=torch.float32, device=device)
         self.indexer = torch.empty(self.rows * 512, dtype=torch.float32, device=device)
@@ -57,9 +67,6 @@ class CompressorWorkspace:
         )
         self.slot_mapping = torch.empty(max_tokens, dtype=torch.int64, device=device)
         self.token_to_req = torch.empty(max_tokens, dtype=torch.int32, device=device)
-        self.request_indices = torch.empty(
-            max_requests, dtype=torch.int64, device=device
-        )
         self.valid_requests = torch.empty(max_requests, dtype=torch.bool, device=device)
 
     def state(self, head_dim: int, coff: int) -> torch.Tensor:
@@ -70,19 +77,15 @@ class CompressorWorkspace:
     def projection(self, num_tokens: int, head_dim: int, coff: int) -> torch.Tensor:
         return self.state(head_dim, coff)[:num_tokens, 0]
 
-    def build_metadata(self, batch: Any, num_tokens: int, num_reqs: int) -> Any:
-        from .compressor import CompressorMetadata
-
-        model_tokens = getattr(batch, "num_tokens_after_padding", num_tokens)
+    def build_metadata(
+        self, batch: Any, num_tokens: int, num_reqs: int
+    ) -> WorkspaceMetadata:
+        model_tokens = batch.num_tokens_after_padding
         self.slot_mapping[:model_tokens].fill_(-1)
         self.token_to_req[:model_tokens].zero_()
         self.valid_requests.zero_()
-        active_requests = batch.idx_mapping.numel()
-        self.request_indices[:active_requests].copy_(batch.idx_mapping)
-        if num_reqs > active_requests:
-            self.request_indices[active_requests:num_reqs].zero_()
         _map_current_rows[
-            (num_reqs, triton.cdiv(batch.num_scheduled_tokens.max(), 256))
+            (num_reqs, triton.cdiv(int(batch.num_scheduled_tokens.max()), 256))
         ](
             batch.query_start_loc,
             batch.positions,
@@ -103,47 +106,58 @@ class CompressorWorkspace:
             model_tokens,
             TAIL=self.tail_slots,
         )
-        return CompressorMetadata(
+        return WorkspaceMetadata(
             block_table=self.block_table,
             slot_mapping=self.slot_mapping[:model_tokens],
-            block_size=1,
             token_to_req_indices=self.token_to_req[:model_tokens],
-            # V2 CPU positions are upper bounds during async scheduling.
-            # The compression kernel checks the exact GPU token positions.
-            c128_boundary=None,
-            request_indices=self.request_indices,
             query_start_loc=batch.query_start_loc[: num_reqs + 1],
             seq_lens=batch.seq_lens[:num_reqs],
+            valid_requests=self.valid_requests,
         )
 
-    def restore(self, tail: torch.Tensor, metadata: Any, state: torch.Tensor) -> None:
-        _transfer_tail[(self.max_requests, tail.shape[1])](
-            tail,
-            state,
-            metadata.request_indices,
-            self.valid_requests,
+    def restore(
+        self,
+        paged: torch.Tensor,
+        persistent_metadata: Any,
+        metadata: WorkspaceMetadata,
+        state: torch.Tensor,
+        window: int,
+        compress_ratio: int,
+    ) -> None:
+        _restore_paged_tail[(metadata.seq_lens.numel(),)](
+            paged,
+            paged.stride(0),
+            paged.stride(1),
+            persistent_metadata.block_table,
+            persistent_metadata.block_table.stride(0),
+            persistent_metadata.block_size,
             metadata.query_start_loc,
             metadata.seq_lens,
+            metadata.valid_requests,
             metadata.block_table,
             metadata.block_table.stride(0),
-            tail.shape[1],
-            WIDTH=tail.shape[-1],
-            RESTORE=True,
+            state,
+            WINDOW=window,
+            COMPRESS_RATIO=compress_ratio,
+            WIDTH=state.shape[-1],
         )
 
-    def commit(self, tail: torch.Tensor, metadata: Any, state: torch.Tensor) -> None:
-        _transfer_tail[(self.max_requests, tail.shape[1])](
-            tail,
+    def commit(
+        self,
+        paged: torch.Tensor,
+        persistent_metadata: Any,
+        metadata: WorkspaceMetadata,
+        state: torch.Tensor,
+    ) -> None:
+        _commit_paged_rows[(persistent_metadata.slot_mapping.numel(),)](
             state,
-            metadata.request_indices,
-            self.valid_requests,
-            metadata.query_start_loc,
-            metadata.seq_lens,
-            metadata.block_table,
-            metadata.block_table.stride(0),
-            tail.shape[1],
-            WIDTH=tail.shape[-1],
-            RESTORE=False,
+            paged,
+            paged.stride(0),
+            paged.stride(1),
+            persistent_metadata.slot_mapping,
+            metadata.slot_mapping,
+            persistent_metadata.block_size,
+            WIDTH=state.shape[-1],
         )
 
 
@@ -152,20 +166,20 @@ def _map_current_rows(
     query_starts,
     positions,
     is_padding,
-    block_table,
+    table,
     table_stride,
     slots,
     token_to_req,
     BLOCK: tl.constexpr,
 ):
     req = tl.program_id(0)
-    start = tl.load(query_starts + req)
+    begin = tl.load(query_starts + req)
     end = tl.load(query_starts + req + 1)
-    token = start + tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    token = begin + tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     exists = token < end
     valid = exists & ~tl.load(is_padding + token, exists, True)
     position = tl.load(positions + token, valid, 0)
-    tl.store(block_table + req * table_stride + position, token, valid)
+    tl.store(table + req * table_stride + position, token, valid)
     tl.store(slots + token, tl.where(valid, token, -1), exists)
     tl.store(token_to_req + token, req, exists)
 
@@ -176,7 +190,7 @@ def _map_tail_rows(
     seq_lens,
     is_padding,
     valid_requests,
-    block_table,
+    table,
     table_stride,
     num_tokens,
     TAIL: tl.constexpr,
@@ -189,40 +203,67 @@ def _map_tail_rows(
     computed = tl.load(seq_lens + req) - (end - begin)
     position = computed - TAIL + tl.arange(0, TAIL)
     row = num_tokens + req * TAIL + position % TAIL
-    tl.store(block_table + req * table_stride + position, row, valid & (position >= 0))
+    tl.store(table + req * table_stride + position, row, valid & (position >= 0))
 
 
 @triton.jit
-def _transfer_tail(
-    tail,
-    state,
-    request_indices,
-    valid_requests,
+def _restore_paged_tail(
+    paged,
+    stride0,
+    stride1,
+    persistent_table,
+    persistent_table_stride,
+    persistent_block_size,
     query_starts,
     seq_lens,
-    block_table,
+    valid_requests,
+    table,
     table_stride,
-    window,
+    state,
+    WINDOW: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
     WIDTH: tl.constexpr,
-    RESTORE: tl.constexpr,
 ):
     req = tl.program_id(0)
-    row = tl.program_id(1)
     if not tl.load(valid_requests + req):
         return
-    slot = tl.load(request_indices + req)
-    end = tl.load(seq_lens + req)
-    if RESTORE:
-        end -= tl.load(query_starts + req + 1) - tl.load(query_starts + req)
-    position = end - window + row
-    if position >= 0:
-        physical = tl.load(block_table + req * table_stride + position)
-        column = tl.arange(0, WIDTH)
-        tail_ptr = tail + (slot * window + position % window) * WIDTH + column
-        state_ptr = state + physical * WIDTH + column
-        if RESTORE:
-            values = tl.load(tail_ptr)
-            tl.store(state_ptr, values)
-        else:
-            values = tl.load(state_ptr)
-            tl.store(tail_ptr, values)
+    query_len = tl.load(query_starts + req + 1) - tl.load(query_starts + req)
+    start = tl.load(seq_lens + req) - query_len
+    if (start + query_len) // COMPRESS_RATIO == start // COMPRESS_RATIO:
+        return
+    for offset in range(WINDOW):
+        position = start - WINDOW + offset
+        if position >= 0:
+            block = tl.load(
+                persistent_table
+                + req * persistent_table_stride
+                + position // persistent_block_size
+            ).to(tl.int64)
+            # Packed pools stride across every layer's page tuple.  The
+            # element offset exceeds int32 well before the pool fills.
+            row = tl.load(table + req * table_stride + position)
+            columns = tl.arange(0, WIDTH)
+            values = tl.load(
+                paged
+                + block * stride0
+                + position % persistent_block_size * stride1
+                + columns,
+                block > 0,
+                other=0,
+            )
+            tl.store(state + row * WIDTH + columns, values)
+
+
+@triton.jit
+def _commit_paged_rows(
+    state, paged, stride0, stride1, slots, valid_slots, block_size, WIDTH: tl.constexpr
+):
+    token = tl.program_id(0)
+    slot = tl.load(slots + token)
+    block = slot // block_size
+    if tl.load(valid_slots + token) >= 0 and slot >= 0 and block > 0:
+        columns = tl.arange(0, WIDTH)
+        values = tl.load(state + token * WIDTH + columns)
+        tl.store(
+            paged + block * stride0 + slot % block_size * stride1 + columns, values
+        )

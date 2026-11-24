@@ -23,6 +23,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
     MambaSpec,
+    MLAAttentionSpec,
     SlidingWindowMLASpec,
     SlidingWindowSpec,
 )
@@ -575,17 +576,16 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         )
         assert pcp_world_size == 1, "PCP not support hybrid attn now."
         if dcp_world_size > 1:
-            # DCP shards full-attention KV across ranks and replicates Mamba
-            # state; other spec types (e.g. sliding window) have no DCP-aware
-            # handling yet, so reject them explicitly.
+            # DSv4 also supports sharded SWA and replicated compressor state.
             for g in kv_cache_config.kv_cache_groups:
                 assert isinstance(g.kv_cache_spec, (FullAttentionSpec, MambaSpec)) or (
-                    not enable_caching
-                    and isinstance(g.kv_cache_spec, SlidingWindowMLASpec)
+                    isinstance(
+                        g.kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
+                    )
                     and g.kv_cache_spec.model_version == "deepseek_v4"
                 ), (
                     "DCP with hybrid KV cache layouts only supports "
-                    "full-attention and Mamba groups, got: "
+                    "full-attention, Mamba, and DeepSeek V4 SWA groups, got: "
                     f"{type(g.kv_cache_spec).__name__}."
                 )
         # Fine-grained hash hits require Mamba "align", no context
@@ -798,7 +798,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     alignment_tokens=self._cache_hit_alignment_tokens,
                     dcp_world_size=(
                         self.dcp_world_size
-                        if isinstance(spec, FullAttentionSpec)
+                        if isinstance(spec, (FullAttentionSpec, SlidingWindowMLASpec))
+                        and not getattr(spec, "dcp_replicated", False)
                         else 1
                     ),
                 )
@@ -865,6 +866,12 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 kv_cache_spec=spec,
                 drop_eagle_block=use_eagle,
                 alignment_tokens=self._cache_hit_alignment_tokens,
+                dcp_world_size=(
+                    self.dcp_world_size
+                    if isinstance(spec, (FullAttentionSpec, SlidingWindowMLASpec))
+                    and not getattr(spec, "dcp_replicated", False)
+                    else 1
+                ),
             )
             for gid, blks in zip(group_ids, blocks):
                 hit_blocks[gid] = blks
