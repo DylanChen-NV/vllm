@@ -77,9 +77,12 @@ setting. To return to the previous Stage 2 path, set
 TP8/DCP1 requires the prefill optimization flag zero.
 
 Both examples enable prefix caching and `FULL_AND_PIECEWISE`, with 16 request
-slots and a 2 GiB KV pool. Explicit `kv-cache-memory-bytes` overrides automatic sizing.
+slots. The 8K preset uses a 2 GiB KV pool; the 32K preset uses 2.25 GiB because
+paged compressor tails/checkpoints now share that pool. See the
+[admission calculation](dcp8_prefix_graph.md#fixed-pool-admission).
+Explicit `kv-cache-memory-bytes` overrides automatic sizing.
 To use automatic budgeting, remove that key; utilization 0.94 then applies.
-The 2 GiB example is not a universal capacity setting for other workloads.
+The fixed pools are not universal capacity settings for other workloads.
 
 The model limit 132096 matches 131071 prompt tokens plus 1025 outputs in
 the experiment. A deployment model must natively permit the chosen length.

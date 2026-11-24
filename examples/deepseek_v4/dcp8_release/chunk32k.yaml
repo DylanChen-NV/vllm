@@ -17,7 +17,9 @@ enable-chunked-prefill: true
 enable-prefix-caching: true
 disable-hybrid-kv-cache-manager: false
 disable-custom-all-reduce: true
-kv-cache-memory-bytes: 2147483648
+# Paged compressor tails/checkpoints share this pool; BS16 needs >2.133 GiB
+# with the native 32K admission bound in the recorded barrier workload.
+kv-cache-memory-bytes: 2415919104
 gpu-memory-utilization: 0.94
 compilation-config:
   cudagraph_mode: FULL_AND_PIECEWISE

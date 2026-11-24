@@ -70,6 +70,34 @@ reinterpreted 16/32 query heads as 64 and corrupted token-row boundaries. The
 repair pads each token's head dimension with zeros. DCP8 already has 64 heads
 and returns the original tensor; DCP1 does not take this branch.
 
+## Fixed-pool admission
+
+The original private tails were outside the explicit KV pool. Paged tails and
+checkpoints now use that pool, so an unchanged fixed byte budget does not retain
+the same amount of space for all other KV groups. Automatic sizing and fixed-pool
+examples must keep this accounting distinction.
+
+For the measured 128K/BS16 workload, a packed physical page is 1002240 bytes.
+At chunk32K with async PP1, the native bound covers 65536 in-flight tokens. Its
+per-new-request admission is 64 main pages, two SWA groups of 130 pages each,
+105 C4 state pages and 595 C128 state pages: 1024 pages total. A completely
+prefilled request holds 64+1+1+2+16=84 pages after normal processed-token cleanup.
+This separates the safe transient reservation from currently occupied pages.
+
+A 2 GiB pool has 2142 pages, including one null page. Holding 14 prefilled
+requests leaves 2141-14*84=965 pages, below that 1024-page reservation. The
+test-only barrier prevents those requests from decoding and freeing space, so
+its BS16 measurement cannot progress. Native CPU managers reproduce the exact
+965-page GPU diagnostic. This was not a CUDA OOM or a reason to bypass admission.
+
+To admit the sixteenth request while holding fifteen requires at least
+1+15*84+1024=2285 pages, about 2.133 GiB. The 32K preset therefore uses 2.25 GiB
+(2410 pages); the 8K preset retains 2 GiB. The BS16 GPU retest and its actual
+allocated peak are recorded in the companion report. Original fixed-2-GiB
+historical tables are preserved as historical measurements. Neither raising
+the fixed pool nor enabling prefix caching guarantees that all sixteen complete
+long prefixes can remain resident; a separate 24 GiB pool tests real 128K hits.
+
 ## Validation record
 
 Completed inference diagnostics use eight H10080GB/NV18 GPUs and the pinned
@@ -90,9 +118,22 @@ final installed-source run and subsequent long-context prefix results.
 | Mixed scheduling and dynamic FULL batches | Every rank observes 1462 mixed-layer calls and FULL replay at BS1/4/16 |
 | 128K, BS16, prefix off, FULL, chunk8192 | Two rounds pass; 16400 selected logprobs equal to the previous release; warm step 31.611086 ms, allocated peak 39.645948 GiB/rank |
 | 128K, BS16, prefix off, FULL, chunk131072 | Two rounds pass; selected logprobs equal; warm step 31.581284 ms, allocated peak 66.545445 GiB/rank |
+| 128K, BS16, prefix on, FULL, chunk8192, 2 GiB pool | Two rounds pass, selected logprobs equal; warm step 31.601563 ms, allocated peak 39.645948 GiB/rank; complete long prefixes do not stay resident |
+| 128K, BS16, prefix on, FULL, chunk32768, 2.25 GiB pool | Two rounds pass, all 16400 selected logprobs equal; warm step 31.570760 ms, allocated peak 44.667744 GiB/rank; native admission retained |
+| 128K, BS16, resident prefix, final installed code, 24 GiB pool | All 16 requests hit 129024 tokens; all 16400 selected logprobs equal to cold and historical release; warm step 31.581073 ms |
 | Prefix/FULL with V3 communication, BS4/context4096 | Warm decode step 24.689652 ms; actual routes enabled on all ranks |
-| DCP1 prefix/FULL compatibility | Two rounds pass, repeat-exact, eight ranks each replay FULL 512 times; native prefill fallback and 3 GiB diagnostic pool |
+| DCP1/2/4 prefix/FULL compatibility | Two rounds pass, cold/hit repeat-exact, eight ranks each replay FULL 512 times; native prefill fallback; DCP1 pool 3 GiB, DCP2/4 pool 2 GiB |
 | New CPU regressions plus type/style gates | 24 tests pass; full pre-commit and mypy 3.12 pass |
+| Final installed cache/tools, padding, GPU compressor, collectives | 107 + 9 + 27 + 240 cases pass; short/long worker audits verify the installed commit and real routes on eight ranks |
+| Direct paged-state memcheck, six C4/indexer/C128 decode/prefill cases | Full kernel instrumentation, exact CPU oracle and packed backing/null/hole checks; ERROR SUMMARY: 0 errors |
+
+The executable implementation tested above is
+`fa3b18ecea1e4ec1a9ab8c41a2b73c87744f0e23`. Subsequent documentation and
+fixed-pool preset changes retain identical `vllm/`, `csrc/`, tests and tools.
+The final source/native installation identity is in the companion manifest.
+In the separate 24 GiB resident-prefix case, allocated peak is 61.645948 GiB/rank
+and minimum sampled physical free is 15.106445 GiB. The allocated difference
+from the 2 GiB run is exactly the additional 22 GiB of pool capacity.
 
 The quoted latencies are controlled decode completion intervals, not complete
 generation latency or TTFT. The original PIECEWISE/FULL pair shares one node;
@@ -106,6 +147,13 @@ Diagnostics: DFW jobs `22836393` (original graph probe), `22836792` (initial
 unit/GPU kernels), `22837029` (four combinations), `22837994` (long prefix-off),
 `22840170` (prefix forks, eviction and long prefix-on), `22840773` (DCP1),
 `22841124` (CPU gates), and `22840756` (checkpoint-publication red/green).
+Final installed-model/worker evidence is in `22842315`; resident long-prefix
+evidence is in `22841888`, direct all-kernel memcheck in `22844231`, and the
+CPU fixed-pool admission reconstruction in `22842850`. The earlier pytest
+memcheck fixture did not complete and was replaced by the direct CPU-oracle
+fixture; its partial output is not a passing result.
+The 32K/2.25 GiB long test is `22842702`; the same job also contains the short
+paired V3-selector comparison recorded in the companion report.
 
 The model is the same 43-layer R9 snapshot used by the earlier release.
 Historical RL token streams provide controlled prompts and forced continuations;
