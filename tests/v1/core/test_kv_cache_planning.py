@@ -1315,6 +1315,30 @@ def new_swa_mla_spec(head_size=576, sliding_window=128, model_version=None):
     )
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("window", [5208, 5248])
+def test_align_r3_replay_window(grouped, window):
+    swa = replace(new_swa_mla_spec(), bounded_replay=True, replay_tokens=window)
+    spec = (
+        UniformTypeKVCacheSpecs(block_size=swa.block_size, kv_cache_specs={"swa": swa})
+        if grouped
+        else swa
+    )
+    group = KVCacheGroupSpec(["swa"], spec)
+    full = KVCacheGroupSpec(["mla"], new_mla_spec())
+    full_spec = full.kv_cache_spec
+    config = KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=[group, full])
+
+    kv_cache_planning.align_r3_replay_window(config, 64)
+    aligned = group.kv_cache_spec
+    assert 11392 - aligned.prefix_replay_tokens == 6144
+    assert (aligned.first_spec if grouped else aligned).prefix_replay_tokens == 5248
+    assert full.kv_cache_spec is full_spec
+    assert swa.prefix_replay_tokens == window
+    kv_cache_planning.align_r3_replay_window(config, 64)
+    assert group.kv_cache_spec is aligned
+
+
 def new_indexer_mla_spec(block_size=16):
     # Sparse-attention indexer k_cache: an MLAAttentionSpec with a much smaller
     # page size than the main MLA attention (uint8, small head), so their pages

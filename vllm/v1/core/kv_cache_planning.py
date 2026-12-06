@@ -1410,6 +1410,28 @@ def _auto_fit_max_model_len(
         )
 
 
+def align_r3_replay_window(config: KVCacheConfig, hash_block_size: int) -> None:
+    """Start bounded replay on an R3 hash boundary, including its KV write mask."""
+    def align(spec: KVCacheSpec) -> KVCacheSpec:
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            layers = {name: align(layer) for name, layer in spec.kv_cache_specs.items()}
+            if any(layers[name] is not layer for name, layer in spec.kv_cache_specs.items()):
+                return replace(spec, kv_cache_specs=layers)
+        elif isinstance(spec, SlidingWindowMLASpec) and spec.bounded_replay:
+            # The scheduler, SWA block manager and worker write protection must
+            # use the same window. Rounding the scheduler's start alone would
+            # leave the end of the already cached prefix writable.
+            window = spec.prefix_replay_tokens
+            rounded = round_up(window, hash_block_size)
+            if rounded != window:
+                return replace(spec, replay_tokens=rounded)
+        return spec
+
+    for group in config.kv_cache_groups:
+        if group.kv_cache_spec.prefix_replay_tokens:
+            group.kv_cache_spec = align(group.kv_cache_spec)
+
+
 def _project_kv_cache_groups_to_worker(
     global_kv_cache_groups: list[KVCacheGroupSpec],
     worker_spec: dict[str, KVCacheSpec],
